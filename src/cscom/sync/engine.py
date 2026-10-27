@@ -1,0 +1,525 @@
+"""Moteur de synchronisation : envoi, tirage, résolution des conflits.
+
+Trois niveaux de résolution, décrits dans docs/03-mongodb-sync.md §3 :
+
+1. **Ajout seul** — pointages, journal des congés, journal d'audit. Aucun
+   conflit possible : on insère, et un doublon signifie « déjà reçu ».
+2. **Dernier écrivain gagne, comparé par horloge logique** — référentiels,
+   fiches employés. Le HLC est monotone, donc une machine dont la date est
+   fausse ne peut pas écraser le travail des autres.
+3. **Arbitrage humain** — comptes, demandes de congé, plannings publiés. La
+   version distante est appliquée pour que tous les postes convergent, la
+   version locale est conservée intacte dans ``sync_conflicts``.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+
+from sqlalchemy import insert, select, update
+from sqlalchemy.engine import Connection
+
+from cscom.core.clock import utc_iso
+from cscom.core.enums import AuditCategory, OutboxStatus, Severity
+from cscom.data import schema
+from cscom.data.repositories.audit_repo import AuditEntry, AuditRepository
+from cscom.data.repositories.base_repo import WriteContext, new_uuid
+from cscom.sync.backend import (
+    APPEND_ONLY,
+    MANUAL_RESOLUTION,
+    SYNC_ORDER,
+    RemoteDocument,
+    SyncBackend,
+)
+
+PULL_BATCH = 400
+PUSH_BATCH = 200
+
+
+@dataclass(slots=True)
+class SyncReport:
+    """Ce qu'un cycle a effectivement fait."""
+
+    pushed: int = 0
+    pulled: int = 0
+    conflicts: int = 0
+    failures: int = 0
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def did_something(self) -> bool:
+        return bool(self.pushed or self.pulled or self.conflicts)
+
+    def summary(self) -> str:
+        if not self.did_something and not self.errors:
+            return "Rien à synchroniser."
+        parts = []
+        if self.pushed:
+            parts.append(f"{self.pushed} envoyé(s)")
+        if self.pulled:
+            parts.append(f"{self.pulled} reçu(s)")
+        if self.conflicts:
+            parts.append(f"{self.conflicts} conflit(s)")
+        if self.errors:
+            parts.append(f"{len(self.errors)} erreur(s)")
+        return " · ".join(parts) or "Rien à synchroniser."
+
+
+class SyncEngine:
+    def __init__(self, backend: SyncBackend, context: WriteContext) -> None:
+        self.backend = backend
+        self.ctx = context
+        self.audit = AuditRepository(context)
+
+    # --- Cycle complet -------------------------------------------------------
+
+    def run_cycle(self, conn: Connection) -> SyncReport:
+        """Un tour complet : tirage puis envoi.
+
+        Le tirage passe en premier pour que l'envoi parte d'un état à jour et
+        détecte moins de conflits inutiles.
+        """
+        report = SyncReport()
+        for table in SYNC_ORDER:
+            try:
+                self._pull_table(conn, table, report)
+            except Exception as exc:  # une table en échec n'arrête pas les autres
+                report.errors.append(f"{table} (réception) : {exc}")
+                report.failures += 1
+
+        try:
+            self._push_pending(conn, report)
+        except Exception as exc:
+            report.errors.append(f"envoi : {exc}")
+            report.failures += 1
+
+        return report
+
+    def push_only(self, conn: Connection) -> SyncReport:
+        """Envoi seul, sans lire quoi que ce soit.
+
+        C'est le cycle courant : un pointage vient d'être enregistré et doit
+        partir. Il ne coûte qu'un seul aller-retour, contre vingt-sept pour un
+        cycle complet.
+        """
+        report = SyncReport()
+        try:
+            self._push_pending(conn, report)
+        except Exception as exc:
+            report.errors.append(f"envoi : {exc}")
+            report.failures += 1
+        return report
+
+    # --- Tirage --------------------------------------------------------------
+
+    def _pull_table(self, conn: Connection, table: str, report: SyncReport) -> None:
+        cursor = self._cursor(conn, table)
+        documents = self.backend.pull(table, cursor, PULL_BATCH)
+        if not documents:
+            return
+
+        applied_cursor = cursor
+        for document in documents:
+            # Chaque document est isolé. Sans cela, un seul enregistrement
+            # malformé venu d'un poste plus récent — ou violant une contrainte
+            # que ce poste connaît et pas l'autre — bloquerait toute la
+            # collection, définitivement et sans bruit, puisque le curseur
+            # cesserait d'avancer.
+            try:
+                with conn.begin_nested():
+                    outcome = self._apply_remote(conn, document)
+            except Exception as exc:
+                report.failures += 1
+                report.errors.append(f"{table}/{document.uuid} : {exc}")
+                self._log_rejected(conn, document, exc)
+                outcome = "rejected"
+
+            if outcome == "conflict":
+                report.conflicts += 1
+            elif outcome == "applied":
+                report.pulled += 1
+
+            # Le curseur avance même sur un document rejeté : le signalement
+            # est au journal, et on ne veut pas rester coincé sur lui.
+            applied_cursor = document.server_updated_at
+
+        self._save_cursor(conn, table, applied_cursor)
+
+    def _resolve_matricule_clash(
+        self, conn: Connection, document: RemoteDocument, values: dict
+    ) -> None:
+        """Renumérote un employé dont le matricule est déjà pris ici.
+
+        Deux postes hors ligne attribuent chacun le premier numéro libre de
+        leur propre base : ils produisent le même. Sans ce rattrapage, la
+        contrainte d'unicité rejetterait l'employé reçu — et cet agent
+        n'existerait tout simplement pas sur ce poste.
+
+        Le matricule est un libellé, pas une identité : l'identité est l'uuid,
+        identique partout. On peut donc renuméroter sans rien casser. La
+        modification est journalisée, parce qu'un matricule qui change tout
+        seul doit pouvoir s'expliquer.
+        """
+        from cscom.data.repositories.employee_repo import EmployeeRepository
+
+        matricule = values.get("matricule")
+        if not matricule:
+            return
+
+        employees = EmployeeRepository(self.ctx)
+        holder = conn.execute(
+            select(schema.employees.c.uuid).where(
+                schema.employees.c.matricule == matricule
+            )
+        ).scalar()
+
+        if holder is None or holder == document.uuid:
+            return  # libre, ou déjà le nôtre
+
+        year = _year_of(matricule)
+        replacement = employees.next_matricule(conn, year)
+        values["matricule"] = replacement
+
+        self.audit.write(
+            conn,
+            AuditEntry(
+                category=AuditCategory.SYNC,
+                action="sync.matricule_reassigned",
+                message=(
+                    f"Matricule {matricule} déjà attribué sur ce poste : "
+                    f"l'employé reçu prend {replacement}."
+                ),
+                severity=Severity.WARNING,
+                entity_type="employees",
+                entity_uuid=document.uuid,
+                entity_label=replacement,
+                details={"was": matricule, "now": replacement, "held_by": holder},
+            ),
+        )
+
+    def _log_rejected(
+        self, conn: Connection, document: RemoteDocument, error: Exception
+    ) -> None:
+        """Journalise un document distant refusé localement."""
+        self.audit.write(
+            conn,
+            AuditEntry(
+                category=AuditCategory.SYNC,
+                action="sync.document_rejected",
+                message=(
+                    f"Enregistrement distant refusé sur {document.table} "
+                    f"({document.uuid}) : il n'a pas pu être appliqué localement."
+                ),
+                severity=Severity.ERROR,
+                entity_type=document.table,
+                entity_uuid=document.uuid,
+                details={"error": str(error)[:400], "hlc": document.hlc},
+            ),
+        )
+
+    def _apply_remote(self, conn: Connection, document: RemoteDocument) -> str:
+        table = _table_of(document.table)
+        if table is None:
+            return "skipped"
+
+        local = conn.execute(
+            select(table).where(table.c.uuid == document.uuid)
+        ).one_or_none()
+
+        values = _to_local(document, table)
+
+        if local is None:
+            if document.table == "employees":
+                self._resolve_matricule_clash(conn, document, values)
+            conn.execute(insert(table), {"uuid": document.uuid, **values})
+            return "applied"
+
+        local_hlc = getattr(local, "updated_at", "") or ""
+        remote_hlc = document.hlc or ""
+
+        if document.table in APPEND_ONLY:
+            # Un fait déjà connu n'a pas à être réécrit.
+            return "skipped"
+
+        if remote_hlc <= local_hlc:
+            return "skipped"
+
+        if document.table in MANUAL_RESOLUTION and _materially_differs(local, values):
+            self._record_conflict(conn, document, local, values)
+            # On applique quand même le distant : tous les postes doivent
+            # afficher la même chose en attendant l'arbitrage.
+            conn.execute(update(table).where(table.c.uuid == document.uuid).values(**values))
+            return "conflict"
+
+        conn.execute(update(table).where(table.c.uuid == document.uuid).values(**values))
+        return "applied"
+
+    def _record_conflict(
+        self, conn: Connection, document: RemoteDocument, local, values: dict
+    ) -> None:
+        conn.execute(
+            insert(schema.sync_conflicts),
+            {
+                "uuid": new_uuid(),
+                "entity_table": document.table,
+                "entity_uuid": document.uuid,
+                "entity_label": _label_of(local),
+                "local_json": json.dumps(_row_to_dict(local), ensure_ascii=False, default=str),
+                "remote_json": json.dumps(values, ensure_ascii=False, default=str),
+                "local_hlc": getattr(local, "updated_at", "") or "",
+                "remote_hlc": document.hlc or "",
+                "conflict_fields": json.dumps(
+                    _differing_fields(local, values), ensure_ascii=False
+                ),
+                "detected_at": utc_iso(),
+                "resolution": "PENDING",
+                "resolved_by": None,
+                "resolved_at": None,
+                "resolution_note": None,
+            },
+        )
+        self.audit.write(
+            conn,
+            AuditEntry(
+                category=AuditCategory.SYNC,
+                action="sync.conflict",
+                message=(
+                    f"Conflit de synchronisation sur {document.table} "
+                    f"({_label_of(local) or document.uuid})."
+                ),
+                severity=Severity.WARNING,
+                entity_type=document.table,
+                entity_uuid=document.uuid,
+            ),
+        )
+
+    # --- Envoi ---------------------------------------------------------------
+
+    def _push_pending(self, conn: Connection, report: SyncReport) -> None:
+        rows = conn.execute(
+            select(schema.sync_outbox)
+            .where(
+                schema.sync_outbox.c.status.in_(
+                    (OutboxStatus.PENDING.value, OutboxStatus.FAILED.value)
+                )
+            )
+            .order_by(schema.sync_outbox.c.id)
+            .limit(PUSH_BATCH)
+        ).all()
+
+        for row in rows:
+            payload = json.loads(row.payload_json)
+            result = self.backend.push(
+                row.entity_table, row.entity_uuid, payload, row.hlc
+            )
+
+            if result.applied:
+                self._mark(conn, row.id, OutboxStatus.SENT)
+                report.pushed += 1
+            elif result.conflict:
+                # Le distant est plus récent : le prochain tirage l'apportera.
+                self._mark(conn, row.id, OutboxStatus.CONFLICT, "Version distante plus récente.")
+                report.conflicts += 1
+            else:
+                self._mark(
+                    conn, row.id, OutboxStatus.FAILED, result.error or "Envoi impossible."
+                )
+                report.failures += 1
+
+    def _mark(
+        self, conn: Connection, entry_id: int, status: OutboxStatus, error: str | None = None
+    ) -> None:
+        values: dict = {"status": status.value, "last_error": error}
+        if status is OutboxStatus.SENT:
+            values["sent_at"] = utc_iso()
+        else:
+            values["attempts"] = schema.sync_outbox.c.attempts + 1
+        conn.execute(
+            update(schema.sync_outbox)
+            .where(schema.sync_outbox.c.id == entry_id)
+            .values(**values)
+        )
+
+    # --- Curseurs ------------------------------------------------------------
+
+    def _cursor(self, conn: Connection, table: str) -> str | None:
+        row = conn.execute(
+            select(schema.sync_state.c.last_pull_cursor).where(
+                schema.sync_state.c.collection == table
+            )
+        ).one_or_none()
+        return row[0] if row else None
+
+    def _save_cursor(self, conn: Connection, table: str, cursor: str | None) -> None:
+        exists = conn.execute(
+            select(schema.sync_state.c.collection).where(
+                schema.sync_state.c.collection == table
+            )
+        ).one_or_none()
+        values = {
+            "last_pull_cursor": cursor,
+            "last_pull_at": utc_iso(),
+            "updated_at": utc_iso(),
+        }
+        if exists is None:
+            conn.execute(
+                insert(schema.sync_state), {"collection": table, "pending_count": 0, **values}
+            )
+        else:
+            conn.execute(
+                update(schema.sync_state)
+                .where(schema.sync_state.c.collection == table)
+                .values(**values)
+            )
+
+
+# --- Résolution manuelle ------------------------------------------------------
+
+def pending_conflicts(conn: Connection) -> list:
+    return list(
+        conn.execute(
+            select(schema.sync_conflicts)
+            .where(schema.sync_conflicts.c.resolution.in_((None, "PENDING")))
+            .order_by(schema.sync_conflicts.c.detected_at.desc())
+        ).all()
+    )
+
+
+def count_conflicts(conn: Connection) -> int:
+    from sqlalchemy import func
+
+    return conn.execute(
+        select(func.count())
+        .select_from(schema.sync_conflicts)
+        .where(schema.sync_conflicts.c.resolution.in_((None, "PENDING")))
+    ).scalar_one()
+
+
+def resolve_conflict(
+    conn: Connection,
+    context: WriteContext,
+    conflict_uuid: str,
+    choice: str,
+    note: str,
+) -> None:
+    """Arbitre un conflit. ``choice`` vaut LOCAL ou REMOTE."""
+    row = conn.execute(
+        select(schema.sync_conflicts).where(schema.sync_conflicts.c.uuid == conflict_uuid)
+    ).one()
+
+    if choice == "LOCAL":
+        table = _table_of(row.entity_table)
+        if table is not None:
+            values = json.loads(row.local_json)
+            values.pop("uuid", None)
+            # Nouvelle horloge : la version retenue doit gagner au prochain envoi.
+            values["updated_at"] = str(context.clock.now())
+            conn.execute(
+                update(table).where(table.c.uuid == row.entity_uuid).values(**values)
+            )
+            _requeue(conn, context, row.entity_table, row.entity_uuid, values)
+
+    conn.execute(
+        update(schema.sync_conflicts)
+        .where(schema.sync_conflicts.c.uuid == conflict_uuid)
+        .values(
+            resolution=choice,
+            resolved_by=context.user_uuid,
+            resolved_at=utc_iso(),
+            resolution_note=note,
+        )
+    )
+
+    AuditRepository(context).write(
+        conn,
+        AuditEntry(
+            category=AuditCategory.SYNC,
+            action="sync.resolve_conflict",
+            message=(
+                f"Conflit résolu sur {row.entity_table} : version "
+                f"{'locale' if choice == 'LOCAL' else 'distante'} retenue."
+            ),
+            severity=Severity.WARNING,
+            entity_type=row.entity_table,
+            entity_uuid=row.entity_uuid,
+            justification=note,
+        ),
+    )
+
+
+def _requeue(
+    conn: Connection, context: WriteContext, table_name: str, uuid: str, values: dict
+) -> None:
+    conn.execute(
+        insert(schema.sync_outbox),
+        {
+            "entity_table": table_name,
+            "entity_uuid": uuid,
+            "operation": "UPSERT",
+            "payload_json": json.dumps(values, ensure_ascii=False, default=str),
+            "base_rev": int(values.get("rev", 1)),
+            "hlc": values.get("updated_at", str(context.clock.now())),
+            "status": OutboxStatus.PENDING.value,
+            "attempts": 0,
+            "created_at": utc_iso(),
+        },
+    )
+
+
+# --- Utilitaires --------------------------------------------------------------
+
+def _year_of(matricule: str) -> int:
+    """Année inscrite dans un matricule ``CSC-AAAA-NNN``."""
+    from cscom.core.clock import local_today
+
+    parts = matricule.split("-")
+    if len(parts) >= 2 and parts[1].isdigit():
+        return int(parts[1])
+    return local_today().year
+
+
+def _table_of(name: str):
+    return schema.metadata.tables.get(name)
+
+
+def _to_local(document: RemoteDocument, table) -> dict:
+    """Ne garde que les colonnes connues de la table locale.
+
+    Un poste à jour peut recevoir des documents produits par une version plus
+    récente de l'application : les champs inconnus sont ignorés plutôt que de
+    faire échouer toute la synchronisation.
+    """
+    columns = {column.name for column in table.columns} - {"uuid"}
+    values = {key: value for key, value in document.data.items() if key in columns}
+    values["updated_at"] = document.hlc or values.get("updated_at") or utc_iso()
+    return values
+
+
+def _row_to_dict(row) -> dict:
+    return {key: value for key, value in row._mapping.items()}
+
+
+_IGNORED_IN_COMPARISON = {"updated_at", "rev", "origin_device", "updated_by"}
+
+
+def _differing_fields(local, remote: dict) -> list[str]:
+    current = _row_to_dict(local)
+    return sorted(
+        key
+        for key, value in remote.items()
+        if key not in _IGNORED_IN_COMPARISON and current.get(key) != value
+    )
+
+
+def _materially_differs(local, remote: dict) -> bool:
+    """Une divergence purement technique ne mérite pas d'arbitrage humain."""
+    return bool(_differing_fields(local, remote))
+
+
+def _label_of(row) -> str:
+    for attribute in ("matricule", "reference", "username", "name", "label", "code"):
+        value = getattr(row, attribute, None)
+        if value:
+            return str(value)
+    return ""

@@ -1,0 +1,38 @@
+# CSCOM Socoura — dépendances de production
+# Python 3.11.9 uniquement (voir docs/05-decisions.md, T2)
+
+# --- Interface ---
+PyQt6==6.7.1
+PyQt6-Qt6==6.7.3
+
+# --- Base de données & migrations ---
+SQLAlchemy==2.0.36
+alembic==1.14.0
+
+# --- Sécurité ---
+argon2-cffi==23.1.0
+cryptography==43.0.3
+pywin32==308                # DPAPI (protection de la clé locale)
+
+# --- Badges QR ---
+qrcode==7.4.2
+pillow==10.4.0
+
+# --- Vision / biométrie ---
+# opencv-contrib fournit YuNet (détection) et SFace (reconnaissance) ainsi que
+# le lecteur ONNX qui va avec : onnxruntime n'est pas nécessaire.
+opencv-contrib-python==4.10.0.84
+numpy==1.26.4
+
+# --- PDF & exports (Lot 5) ---
+reportlab==4.2.5
+matplotlib==3.9.2
+openpyxl==3.1.5
+
+# --- Synchronisation & journalisation (Lot 6) ---
+pymongo==4.10.1
+requests==2.32.3
+loguru==0.7.2
+
+# --- Utilitaires ---
+python-dateutil==2.9.0.post0

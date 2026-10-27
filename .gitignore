@@ -1,0 +1,21 @@
+# Environnement
+.venv/
+__pycache__/
+*.py[cod]
+
+# Données locales du poste (base, coffre, exports, sauvegardes)
+.data/
+
+# Build
+build/dist/
+build/work/
+*.spec.bak
+
+# Outils
+.pytest_cache/
+.ruff_cache/
+
+# Sorties de construction
+build/dist/
+build/work/
+build/output/

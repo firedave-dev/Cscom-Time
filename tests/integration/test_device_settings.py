@@ -1,0 +1,172 @@
+"""Réglages propres à un poste.
+
+Le point qui compte : ces valeurs ne doivent **jamais** partir vers les autres
+postes. Le kiosque de l'entrée et le bureau de l'administration n'ont pas la
+même caméra, et l'un ne doit pas écraser le réglage de l'autre.
+"""
+
+from __future__ import annotations
+
+import pytest
+from sqlalchemy import select
+
+from cscom.core.enums import DeviceType
+from cscom.data import schema
+from cscom.data.database import connection, transaction
+from cscom.services.auth_service import AuthService
+from cscom.services.bootstrap_service import BootstrapService
+from cscom.services.context import AppContext
+from cscom.services.device_settings import (
+    CAMERA_INDEX,
+    camera_index,
+    camera_label,
+    face_threshold,
+    set_camera_index,
+    set_value,
+)
+from cscom.sync.backend import SYNC_ORDER
+
+
+@pytest.fixture
+def poste(context: AppContext) -> AppContext:
+    with transaction() as conn:
+        result = BootstrapService(context).initialise_locally(
+            conn, device_name="Kiosque", device_type=DeviceType.KIOSK
+        )
+    passwords = {a.role.value: a.temporary_password for a in result.accounts}
+    with transaction() as conn:
+        AuthService(context).sign_in(conn, "dev", passwords["DEV"])
+    return context
+
+
+def test_camera_defaults_to_automatic_detection(poste: AppContext) -> None:
+    with connection() as conn:
+        assert camera_index(conn) is None
+
+
+def test_choosing_a_camera_is_remembered(poste: AppContext) -> None:
+    with transaction() as conn:
+        set_camera_index(conn, 1, label="Caméra 1 · 1280×720 · externe (USB)")
+
+    with connection() as conn:
+        assert camera_index(conn) == 1
+        assert "externe" in camera_label(conn)
+
+
+def test_going_back_to_automatic(poste: AppContext) -> None:
+    with transaction() as conn:
+        set_camera_index(conn, 2, label="Caméra 2")
+    with transaction() as conn:
+        set_camera_index(conn, None)
+
+    with connection() as conn:
+        assert camera_index(conn) is None
+
+
+def test_a_corrupt_value_falls_back_to_automatic(poste: AppContext) -> None:
+    """Un réglage abîmé ne doit pas empêcher la caméra de démarrer."""
+    with transaction() as conn:
+        set_value(conn, CAMERA_INDEX, "n'importe quoi")
+
+    with connection() as conn:
+        assert camera_index(conn) is None
+
+
+def test_device_settings_never_reach_other_stations(poste: AppContext) -> None:
+    """Le cœur du sujet : ce réglage est local, point.
+
+    Deux protections se cumulent — la table n'est pas dans l'ordre de
+    synchronisation, et l'entrée porte ``is_synced = 0``.
+    """
+    with transaction() as conn:
+        set_camera_index(conn, 1, label="Webcam USB")
+
+    assert "app_settings" not in SYNC_ORDER
+
+    with connection() as conn:
+        queued = conn.execute(select(schema.sync_outbox.c.entity_table)).scalars().all()
+        row = conn.execute(
+            select(schema.app_settings).where(schema.app_settings.c.key == CAMERA_INDEX)
+        ).one()
+
+    assert "app_settings" not in queued
+    assert not row.is_synced
+
+
+def test_threshold_is_read_back(poste: AppContext) -> None:
+    from cscom.services.device_settings import FACE_THRESHOLD
+
+    with connection() as conn:
+        assert face_threshold(conn) == 0.60
+
+    with transaction() as conn:
+        set_value(conn, FACE_THRESHOLD, "0.55")
+
+    with connection() as conn:
+        assert face_threshold(conn) == 0.55
+
+
+def test_resolve_camera_index_without_a_connection(poste: AppContext) -> None:
+    """La vue caméra appelle ce raccourci au démarrage du fil de capture."""
+    from cscom.services.device_settings import resolve_camera_index
+
+    with transaction() as conn:
+        set_camera_index(conn, 1, label="Webcam USB")
+
+    assert resolve_camera_index() == 1
+
+
+# --- Comptes définitifs -------------------------------------------------------
+
+def test_accounts_have_no_temporary_password(poste: AppContext) -> None:
+    """Les identifiants sont définis une fois pour toutes, à la préparation de
+    la base centrale : rien à changer à la première connexion."""
+    from sqlalchemy import select as sql_select
+
+    with connection() as conn:
+        rows = conn.execute(sql_select(schema.users)).all()
+
+    assert rows
+    assert not any(row.must_change_password for row in rows)
+
+
+def test_signing_in_does_not_ask_for_a_change(context: AppContext) -> None:
+    from cscom.core.enums import DeviceType as DT
+    from cscom.services.auth_service import AuthService
+    from cscom.services.bootstrap_service import BootstrapService
+
+    with transaction() as conn:
+        result = BootstrapService(context).initialise_locally(
+            conn, device_name="Poste", device_type=DT.ADMIN
+        )
+    passwords = {a.role.value: a.temporary_password for a in result.accounts}
+
+    with transaction() as conn:
+        outcome = AuthService(context).sign_in(conn, "dev", passwords["DEV"])
+
+    assert outcome.ok
+    assert not outcome.must_change_password
+
+
+def test_the_dev_account_can_still_reset_a_password(context: AppContext) -> None:
+    """Seul recours si un mot de passe fuite : sans lui, il n'y en aurait aucun."""
+    from cscom.core.enums import DeviceType as DT
+    from cscom.data.repositories.user_repo import UserRepository
+    from cscom.services.auth_service import AuthService
+    from cscom.services.bootstrap_service import BootstrapService
+
+    with transaction() as conn:
+        result = BootstrapService(context).initialise_locally(
+            conn, device_name="Poste", device_type=DT.ADMIN
+        )
+    passwords = {a.role.value: a.temporary_password for a in result.accounts}
+    with transaction() as conn:
+        AuthService(context).sign_in(conn, "dev", passwords["DEV"])
+        target = UserRepository(context.write).by_username(conn, "administration")
+
+    with transaction() as conn:
+        fresh = AuthService(context).reset_password_generated(conn, target.uuid)
+
+    assert fresh and fresh != passwords["ADMIN"]
+    with transaction() as conn:
+        assert AuthService(context).sign_in(conn, "administration", fresh).ok

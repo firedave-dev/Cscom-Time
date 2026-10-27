@@ -1,0 +1,223 @@
+"""Coffre à secrets local.
+
+Contient ce qui ne doit jamais apparaître en clair sur le disque : la clé de
+signature des badges, la clé d'organisation qui protège les encodages faciaux,
+l'URI MongoDB et les webhooks Discord.
+
+Protection : le fichier est chiffré en AES-256-GCM avec une clé elle-même
+protégée par **DPAPI** (``CryptProtectData``, portée machine). Conséquence
+pratique : copier ``vault/secrets.enc`` sur un autre ordinateur ne sert à rien,
+le déchiffrement échoue. C'est ce qui fait qu'un poste volé ne livre ni les
+badges ni la base distante.
+
+Sur une plateforme sans DPAPI (poste de développement Linux, exécution des
+tests), on retombe sur une clé dérivée d'un fichier local. Ce mode est signalé
+par ``is_hardware_protected == False`` et n'est pas destiné à la production.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets as pysecrets
+from pathlib import Path
+from typing import Any
+
+from cscom.config import paths
+from cscom.core.security.crypto import (
+    KEY_ID_LOCAL,
+    Ciphertext,
+    DecryptionError,
+    decrypt,
+    encrypt,
+)
+
+_SECRETS_FILE = "secrets.enc"
+_KEY_FILE = "device.key"
+
+# Noms des secrets gérés
+BADGE_HMAC_KEY = "badge_hmac_key"
+ORG_ENCRYPTION_KEY = "org_encryption_key"
+MONGO_URI = "mongo_uri"
+DISCORD_WEBHOOKS = "discord_webhooks"
+
+
+def _dpapi_available() -> bool:
+    try:
+        import win32crypt  # noqa: F401
+    except ImportError:
+        return False
+    return os.name == "nt"
+
+
+def _protect(data: bytes) -> bytes:
+    import win32crypt
+
+    return win32crypt.CryptProtectData(data, "CSCOM Socoura", None, None, None, 0)
+
+
+def _unprotect(blob: bytes) -> bytes:
+    import win32crypt
+
+    return win32crypt.CryptUnprotectData(blob, None, None, None, 0)[1]
+
+
+class SecretStore:
+    """Lecture/écriture des secrets du poste."""
+
+    def __init__(self, vault_dir: Path | None = None) -> None:
+        self._dir = vault_dir or paths.vault_dir()
+        self._cache: dict[str, Any] | None = None
+
+    @property
+    def is_hardware_protected(self) -> bool:
+        return _dpapi_available()
+
+    # --- Clé de chiffrement du coffre ---------------------------------------
+
+    def _key_path(self) -> Path:
+        return self._dir / _KEY_FILE
+
+    def _load_key(self) -> bytes:
+        self._dir.mkdir(parents=True, exist_ok=True)
+        key_path = self._key_path()
+
+        if key_path.exists():
+            blob = key_path.read_bytes()
+            if _dpapi_available():
+                try:
+                    return _unprotect(blob)
+                except Exception as exc:  # pragma: no cover - dépend de Windows
+                    raise DecryptionError(
+                        "Les données de ce poste ne peuvent pas être lues. "
+                        "Elles ont été créées sur un autre ordinateur ou sous "
+                        "un autre compte Windows."
+                    ) from exc
+            return blob
+
+        key = pysecrets.token_bytes(32)
+        key_path.write_bytes(_protect(key) if _dpapi_available() else key)
+        # Fichier lisible par le seul propriétaire, quand la plateforme le permet.
+        with contextlib_suppress():
+            key_path.chmod(0o600)
+        return key
+
+    # --- Contenu -------------------------------------------------------------
+
+    def _path(self) -> Path:
+        return self._dir / _SECRETS_FILE
+
+    def _load(self) -> dict[str, Any]:
+        if self._cache is not None:
+            return self._cache
+        path = self._path()
+        if not path.exists():
+            self._cache = {}
+            return self._cache
+        payload = Ciphertext.from_combined(path.read_bytes(), KEY_ID_LOCAL)
+        self._cache = json.loads(decrypt(payload, self._load_key()).decode("utf-8"))
+        return self._cache
+
+    def _save(self, data: dict[str, Any]) -> None:
+        self._dir.mkdir(parents=True, exist_ok=True)
+        blob = encrypt(
+            json.dumps(data, ensure_ascii=False).encode("utf-8"),
+            self._load_key(),
+            KEY_ID_LOCAL,
+        ).combined()
+        # Écriture atomique : une coupure de courant en plein enregistrement ne
+        # doit pas laisser un coffre tronqué, donc illisible.
+        temporary = self._path().with_suffix(".tmp")
+        temporary.write_bytes(blob)
+        temporary.replace(self._path())
+        self._cache = data
+
+    def get(self, name: str, default: Any = None) -> Any:
+        return self._load().get(name, default)
+
+    def set(self, name: str, value: Any) -> None:
+        data = dict(self._load())
+        data[name] = value
+        self._save(data)
+
+    def delete(self, name: str) -> None:
+        data = dict(self._load())
+        data.pop(name, None)
+        self._save(data)
+
+    def exists(self) -> bool:
+        return self._path().exists()
+
+    # --- Secrets typés -------------------------------------------------------
+
+    def badge_key(self) -> bytes:
+        """Clé de signature des badges, créée au besoin.
+
+        Elle doit être identique sur tous les postes du centre : un badge émis
+        par le poste RH doit être vérifiable par le kiosque. Elle est donc
+        transmise par la synchronisation lors de l'activation d'un poste (Lot 6).
+        """
+        stored = self.get(BADGE_HMAC_KEY)
+        if stored:
+            return bytes.fromhex(stored)
+        key = pysecrets.token_bytes(32)
+        self.set(BADGE_HMAC_KEY, key.hex())
+        return key
+
+    def set_badge_key(self, key: bytes) -> None:
+        self.set(BADGE_HMAC_KEY, key.hex())
+
+    def org_key(self) -> bytes:
+        """Clé d'organisation protégeant les données biométriques synchronisées."""
+        stored = self.get(ORG_ENCRYPTION_KEY)
+        if stored:
+            return bytes.fromhex(stored)
+        key = pysecrets.token_bytes(32)
+        self.set(ORG_ENCRYPTION_KEY, key.hex())
+        return key
+
+    def set_org_key(self, key: bytes) -> None:
+        self.set(ORG_ENCRYPTION_KEY, key.hex())
+
+    def mongo_uri(self) -> str | None:
+        return self.get(MONGO_URI)
+
+    def set_mongo_uri(self, uri: str) -> None:
+        self.set(MONGO_URI, uri)
+
+    def discord_webhooks(self) -> dict[str, str]:
+        return self.get(DISCORD_WEBHOOKS, {}) or {}
+
+    def set_discord_webhook(self, channel: str, url: str) -> None:
+        hooks = dict(self.discord_webhooks())
+        if url:
+            hooks[channel] = url
+        else:
+            hooks.pop(channel, None)
+        self.set(DISCORD_WEBHOOKS, hooks)
+
+
+class contextlib_suppress:
+    """``contextlib.suppress(Exception)`` sans l'import, pour rester lisible ici."""
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *_exc: object) -> bool:
+        return True
+
+
+_store: SecretStore | None = None
+
+
+def get_store() -> SecretStore:
+    global _store
+    if _store is None:
+        _store = SecretStore()
+    return _store
+
+
+def set_store(store: SecretStore | None) -> None:
+    """Remplace le coffre partagé. Réservé aux tests."""
+    global _store
+    _store = store

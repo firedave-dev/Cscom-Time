@@ -1,0 +1,34 @@
+[project]
+name = "cscom-socoura"
+version = "1.0.0"
+description = "Gestion du personnel — Centre de Santé Communautaire de Socoura"
+requires-python = ">=3.11,<3.12"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]  # caractères Unicode français légitimes
+
+[tool.ruff.lint.per-file-ignores]
+# Les fixtures rendent un tuple complet ; tous les tests n'en utilisent pas
+# chaque élément, et le nommer "_" nuirait à la lisibilité du dépaquetage.
+"tests/**" = ["RUF059"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
+
+[tool.alembic]
+script_location = "migrations"

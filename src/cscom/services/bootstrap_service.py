@@ -1,0 +1,256 @@
+"""Initialisation d'un poste.
+
+Deux chemins possibles :
+
+**Activation en ligne** (nominal, décrit dans docs/03-mongodb-sync.md §4) — le
+poste exige une connexion internet au tout premier lancement, se déclare auprès
+de MongoDB avec un code d'activation, et récupère les trois comptes de base.
+Ce chemin est livré au Lot 6, avec la couche de synchronisation.
+
+**Initialisation locale** (ce module) — crée les trois comptes directement dans
+la base du poste, avec des mots de passe provisoires affichés une seule fois.
+Elle sert tant que le cluster Atlas n'existe pas, et restera ensuite disponible
+comme secours si le centre doit repartir d'un poste isolé.
+
+Dans les deux cas, les trois comptes sont marqués ``is_system`` : personne, pas
+même le compte développeur, ne peut les supprimer — seulement les désactiver.
+Un centre qui perd ses trois comptes perd l'accès à ses propres données.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+
+from sqlalchemy.engine import Connection
+
+from cscom.constants import APP_VERSION
+from cscom.core.clock import utc_iso
+from cscom.core.enums import AuditCategory, DeviceType, Role, Severity
+from cscom.core.security.passwords import generate_temporary_password, hash_password
+from cscom.data.repositories.audit_repo import AuditEntry, AuditRepository
+from cscom.data.repositories.user_repo import DeviceRepository, UserRepository
+from cscom.data.seed import role_default_username, seed_all
+from cscom.services.context import AppContext
+
+_ACCOUNT_DEFINITIONS: tuple[tuple[Role, str], ...] = (
+    (Role.POINTAGE, "Chargé de pointage"),
+    (Role.ADMIN, "Administration du centre"),
+    (Role.DEV, "Compte développeur"),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ProvisionedAccount:
+    username: str
+    temporary_password: str
+    role: Role
+    full_name: str
+
+
+@dataclass(frozen=True, slots=True)
+class BootstrapResult:
+    performed: bool
+    accounts: tuple[ProvisionedAccount, ...]
+    seeded: dict[str, int]
+    message: str
+
+
+class BootstrapService:
+    def __init__(self, context: AppContext) -> None:
+        self.ctx = context
+        self.users = UserRepository(context.write)
+        self.devices = DeviceRepository(context.write)
+        self.audit = AuditRepository(context.write)
+
+    def is_initialised(self, conn: Connection) -> bool:
+        """Un poste est initialisé dès qu'il possède au moins un compte."""
+        return self.users.count(conn) > 0
+
+    def initialise_locally(
+        self, conn: Connection, *, device_name: str, device_type: DeviceType
+    ) -> BootstrapResult:
+        """Crée les référentiels, le poste et les trois comptes de base."""
+        if self.is_initialised(conn):
+            return BootstrapResult(
+                performed=False,
+                accounts=(),
+                seeded={},
+                message="Ce poste est déjà initialisé.",
+            )
+
+        seeded = seed_all(conn, year=date.today().year)
+        self._register_device(conn, device_name, device_type)
+        accounts = self._create_system_accounts(conn)
+
+        self.audit.write(
+            conn,
+            AuditEntry(
+                category=AuditCategory.SYSTEM,
+                action="system.bootstrap",
+                message=(
+                    f"Initialisation du poste « {device_name} » : "
+                    f"{len(accounts)} comptes de base créés."
+                ),
+                severity=Severity.WARNING,
+                details={"seeded": seeded, "mode": "local"},
+            ),
+            username="système",
+            role=Role.DEV.value,
+            device_name=device_name,
+        )
+        return BootstrapResult(
+            performed=True,
+            accounts=accounts,
+            seeded=seeded,
+            message="Poste initialisé.",
+        )
+
+    def initialise_from_central(
+        self,
+        conn: Connection,
+        *,
+        uri: str,
+        activation_code: str,
+        device_name: str,
+        device_type: DeviceType,
+    ) -> BootstrapResult:
+        """Installe le poste depuis la base centrale.
+
+        Les comptes ne sont **pas** créés ici : ils sont tirés de la base
+        centrale, où ils ont été définis une fois pour toutes. Tous les postes
+        partagent donc les mêmes identifiants, et l'agent n'a rien à noter au
+        premier lancement.
+        """
+        from cscom.config.secrets import get_store
+        from cscom.sync.backend import MongoBackend
+        from cscom.sync.engine import SyncEngine
+
+        if self.is_initialised(conn):
+            return BootstrapResult(
+                performed=False, accounts=(), seeded={},
+                message="Ce poste est déjà initialisé.",
+            )
+
+        backend = MongoBackend(uri)
+        try:
+            if not backend.ping():
+                raise ConnectionError(
+                    "La base centrale ne répond pas. Vérifiez la connexion "
+                    "internet et l'adresse saisie."
+                )
+
+            claimed = backend.claim_activation(
+                activation_code,
+                {
+                    "_id": self.ctx.device.uuid,
+                    "name": device_name,
+                    "deviceType": device_type.value,
+                    "hostname": self.ctx.device.hostname,
+                    "appVersion": APP_VERSION,
+                },
+            )
+            if claimed is None:
+                raise ValueError(
+                    "Code d'activation invalide ou déjà utilisé. "
+                    "Demandez-en un nouveau au développeur."
+                )
+
+            # Référentiels d'abord : sans eux, les employés reçus n'auraient
+            # ni service ni horaire auxquels se rattacher.
+            seeded = seed_all(conn, year=date.today().year)
+            self._register_device(conn, device_name, device_type)
+
+            report = SyncEngine(backend, self.ctx.write).run_cycle(conn)
+        finally:
+            backend.close()
+
+        # L'adresse n'est enregistrée qu'une fois l'activation réussie : sinon
+        # un poste refusé garderait une adresse qu'il n'a pas le droit d'utiliser.
+        get_store().set_mongo_uri(uri)
+
+        accounts = ()
+        if not self.users.count(conn):
+            # La base centrale n'a pas encore de comptes : on retombe sur une
+            # création locale plutôt que de livrer un poste sans accès.
+            accounts = self._create_system_accounts(conn)
+
+        self.audit.write(
+            conn,
+            AuditEntry(
+                category=AuditCategory.SYSTEM,
+                action="system.bootstrap",
+                message=(
+                    f"Poste « {device_name} » activé sur la base centrale "
+                    f"({report.pulled} enregistrement(s) reçu(s))."
+                ),
+                severity=Severity.WARNING,
+                details={"seeded": seeded, "mode": "central", "pulled": report.pulled},
+            ),
+            username="système",
+            role=Role.DEV.value,
+            device_name=device_name,
+        )
+
+        return BootstrapResult(
+            performed=True,
+            accounts=accounts,
+            seeded=seeded,
+            message=(
+                "Poste activé. Connectez-vous avec les identifiants du centre."
+                if not accounts
+                else "Poste activé."
+            ),
+        )
+
+    def _register_device(self, conn: Connection, name: str, device_type: DeviceType) -> None:
+        import platform
+
+        self.devices.create(
+            conn,
+            {
+                "uuid": self.ctx.device.uuid,
+                "name": name,
+                "device_type": device_type.value,
+                "hostname": self.ctx.device.hostname,
+                "os_info": f"{platform.system()} {platform.release()}",
+                "app_version": APP_VERSION,
+                "activated_at": utc_iso(),
+                "activation_code": None,
+                "is_active": True,
+                "last_seen_at": utc_iso(),
+            },
+        )
+
+    def _create_system_accounts(self, conn: Connection) -> tuple[ProvisionedAccount, ...]:
+        created: list[ProvisionedAccount] = []
+        for role, full_name in _ACCOUNT_DEFINITIONS:
+            username = role_default_username(role)
+            if self.users.username_taken(conn, username):
+                continue
+            password = generate_temporary_password()
+            self.users.create(
+                conn,
+                {
+                    "username": username,
+                    "password_hash": hash_password(password),
+                    "full_name": full_name,
+                    "role": role.value,
+                    "is_active": True,
+                    # Les mots de passe sont définis à la préparation de la
+                    # base centrale et identiques sur tous les postes : il n'y
+                    # a plus de mot de passe provisoire à remplacer.
+                    "must_change_password": False,
+                    "is_system": True,
+                    "failed_attempts": 0,
+                },
+            )
+            created.append(
+                ProvisionedAccount(
+                    username=username,
+                    temporary_password=password,
+                    role=role,
+                    full_name=full_name,
+                )
+            )
+        return tuple(created)
