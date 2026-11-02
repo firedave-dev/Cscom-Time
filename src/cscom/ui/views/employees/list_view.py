@@ -34,6 +34,7 @@ from cscom.ui.widgets.common import (
     Card,
     EmptyState,
     KpiCard,
+    ResponsiveCardGrid,
     SearchField,
     StatusPill,
     ghost_button,
@@ -68,7 +69,7 @@ class EmployeeListView(QWidget):
         layout.setSpacing(16)
 
         layout.addLayout(self._build_header())
-        layout.addLayout(self._build_kpis())
+        layout.addWidget(self._build_kpis())
         layout.addWidget(self._build_filters())
 
         self._stack = QStackedWidget()
@@ -87,8 +88,9 @@ class EmployeeListView(QWidget):
 
     # --- Construction --------------------------------------------------------
 
-    def _build_header(self) -> QHBoxLayout:
-        row = QHBoxLayout()
+    def _build_header(self) -> QVBoxLayout:
+        row = QVBoxLayout()
+        title_row = QHBoxLayout()
         titles = QVBoxLayout()
         titles.setSpacing(2)
 
@@ -99,44 +101,51 @@ class EmployeeListView(QWidget):
         titles.addWidget(title)
         titles.addWidget(subtitle)
 
-        row.addLayout(titles)
-        row.addStretch()
+        title_row.addLayout(titles)
+        title_row.addStretch()
+        row.addLayout(title_row)
 
+        actions = QHBoxLayout()
+        actions.addStretch()
         if self.ctx.can("face.enroll"):
-            row.addWidget(ghost_button("Enregistrer un visage", self.enroll_face))
+            actions.addWidget(ghost_button("Enregistrer un visage", self.enroll_face))
         if self.ctx.can("badge.issue"):
-            row.addWidget(ghost_button("Badge et QR code", self.manage_badge))
+            actions.addWidget(ghost_button("Badge et QR code", self.manage_badge))
         if self.ctx.can("employee.create"):
-            row.addWidget(primary_button("＋  Nouvel employé", self.create_employee))
+            actions.addWidget(primary_button("＋  Nouvel employé", self.create_employee))
+        if actions.count() > 1:
+            row.addLayout(actions)
         return row
 
-    def _build_kpis(self) -> QHBoxLayout:
-        row = QHBoxLayout()
-        row.setSpacing(14)
+    def _build_kpis(self) -> ResponsiveCardGrid:
         self.kpi_total = KpiCard("Effectif en activité", "—")
         self.kpi_leave = KpiCard("En congé", "—")
         self.kpi_badges = KpiCard("Sans badge actif", "—")
         self.kpi_face = KpiCard("Sans visage enregistré", "—")
-        for card in (self.kpi_total, self.kpi_leave, self.kpi_badges, self.kpi_face):
-            row.addWidget(card)
-        return row
+        return ResponsiveCardGrid(
+            (self.kpi_total, self.kpi_leave, self.kpi_badges, self.kpi_face)
+        )
 
     def _build_filters(self) -> QWidget:
         card = Card(padding=14)
-        row = QHBoxLayout()
-        row.setSpacing(12)
+        filters = QVBoxLayout()
+        filters.setSpacing(8)
+        search_row = QHBoxLayout()
 
         self.search = SearchField("Rechercher un nom, un matricule, un téléphone…")
         self.search.searchTriggered.connect(lambda _: self.refresh())
-        row.addWidget(self.search)
+        search_row.addWidget(self.search, 1)
+        filters.addLayout(search_row)
 
+        row = QHBoxLayout()
+        row.setSpacing(8)
         self.service_filter = QComboBox()
-        self.service_filter.setMinimumWidth(180)
+        self.service_filter.setMinimumWidth(150)
         self.service_filter.currentIndexChanged.connect(self.refresh)
         row.addWidget(self.service_filter)
 
         self.status_filter = QComboBox()
-        self.status_filter.setMinimumWidth(170)
+        self.status_filter.setMinimumWidth(145)
         self.status_filter.addItem("En activité", "ACTIVE_ONLY")
         self.status_filter.addItem("Tous les statuts", None)
         for status in EmployeeStatus:
@@ -144,12 +153,13 @@ class EmployeeListView(QWidget):
         self.status_filter.currentIndexChanged.connect(self.refresh)
         row.addWidget(self.status_filter)
 
-        row.addStretch()
         self.count_label = QLabel()
         self.count_label.setObjectName("Muted")
+        row.addStretch()
         row.addWidget(self.count_label)
 
-        card.body().addLayout(row)
+        filters.addLayout(row)
+        card.body().addLayout(filters)
         return card
 
     def _build_table(self) -> QWidget:

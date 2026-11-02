@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import base64
 import binascii
-from urllib.parse import urlparse
+from typing import Any
+from urllib.parse import quote, urlparse
 
 import requests
 
@@ -112,6 +113,42 @@ class ApiBackend(SyncBackend):
             get_store().set_api_user_token(self.base_url, str(user_uuid), None)
         self.user_token = None
 
+    def admin_list_devices(self) -> list[dict[str, Any]]:
+        return self._request(
+            "GET", "/v1/admin/devices", user_authenticated=True
+        )["devices"]
+
+    def admin_device_details(self, device_id: str) -> dict[str, Any]:
+        return self._request(
+            "GET",
+            f"/v1/admin/devices/{quote(device_id, safe='')}",
+            user_authenticated=True,
+        )["device"]
+
+    def admin_provision_device(
+        self, name: str, device_type: str
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/v1/admin/devices",
+            user_authenticated=True,
+            json={"name": name, "device_type": device_type},
+        )
+
+    def admin_revoke_device(self, device_id: str) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/v1/admin/devices/{quote(device_id, safe='')}/revoke",
+            user_authenticated=True,
+        )
+
+    def admin_reactivate_device(self, device_id: str) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/v1/admin/devices/{quote(device_id, safe='')}/reactivate",
+            user_authenticated=True,
+        )
+
     def pull(self, table: str, cursor: str | None, limit: int) -> list[RemoteDocument]:
         result = self._request(
             "GET",
@@ -194,7 +231,7 @@ class ApiBackend(SyncBackend):
         user_authenticated: bool = False,
         user_session_token: str | None = None,
         **kwargs,
-    ) -> dict:
+    ) -> dict[str, Any]:
         headers = dict(kwargs.pop("headers", {}))
         if authenticated:
             if not self.token:

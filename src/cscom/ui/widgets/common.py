@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import (
     QFrame,
     QGraphicsDropShadowEffect,
     QGraphicsOpacityEffect,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -26,6 +27,7 @@ from PyQt6.QtWidgets import (
 )
 
 from cscom.core.enums import SyncStatus
+from cscom.ui.theme import active_palette
 
 
 class Card(QFrame):
@@ -74,10 +76,13 @@ class KpiCard(Card):
 
         caption = QLabel(label.upper())
         caption.setObjectName("KpiLabel")
+        caption.setWordWrap(True)
+        caption.setMinimumWidth(0)
 
         self._layout.setSpacing(4)
         self._layout.addWidget(caption)
         self._layout.addWidget(self._value)
+        self._value.setMinimumWidth(0)
 
         self._hint = QLabel(hint or "")
         self._hint.setObjectName("Muted")
@@ -89,6 +94,50 @@ class KpiCard(Card):
         if hint is not None:
             self._hint.setText(hint)
             self._hint.setVisible(bool(hint))
+
+
+class ResponsiveCardGrid(QWidget):
+    """Réorganise les cartes en plusieurs colonnes selon l'espace disponible."""
+
+    def __init__(
+        self,
+        cards: tuple[QWidget, ...],
+        *,
+        minimum_card_width: int = 170,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._cards = cards
+        self._minimum_card_width = minimum_card_width
+        self._columns = 0
+        self._layout = QGridLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setHorizontalSpacing(14)
+        self._layout.setVerticalSpacing(14)
+        self._reflow()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._reflow()
+
+    def _reflow(self) -> None:
+        spacing = self._layout.horizontalSpacing()
+        columns = max(
+            1,
+            min(
+                len(self._cards),
+                (self.width() + spacing) // (self._minimum_card_width + spacing),
+            ),
+        )
+        if columns == self._columns:
+            return
+
+        self._columns = columns
+        for index, card in enumerate(self._cards):
+            self._layout.removeWidget(card)
+            self._layout.addWidget(card, index // columns, index % columns)
+        for column in range(len(self._cards)):
+            self._layout.setColumnStretch(column, int(column < columns))
 
 
 class StatusPill(QLabel):
@@ -132,7 +181,7 @@ class SearchField(QLineEdit):
         self.setObjectName("Search")
         self.setPlaceholderText(placeholder)
         self.setClearButtonEnabled(True)
-        self.setMinimumWidth(180)
+        self.setMinimumWidth(120)
 
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -186,11 +235,11 @@ class EmptyState(QWidget):
 class Toast(QFrame):
     """Notification discrète, en bas à droite, qui disparaît d'elle-même."""
 
-    _TONES: ClassVar[dict[str, tuple[str, str]]] = {
-        "success": ("#16A34A", "#E8F6EE"),
-        "error": ("#DC2626", "#FDECEC"),
-        "warning": ("#B45309", "#FEF3E2"),
-        "info": ("#0B6FB8", "#E7F1FA"),
+    _TONE_KEYS: ClassVar[dict[str, tuple[str, str]]] = {
+        "success": ("success", "success_soft"),
+        "error": ("danger", "danger_soft"),
+        "warning": ("warning", "warning_soft"),
+        "info": ("primary", "primary_soft"),
     }
 
     def __init__(
@@ -201,7 +250,10 @@ class Toast(QFrame):
         duration: int = 3500,
     ) -> None:
         super().__init__(parent)
-        colour, background = self._TONES.get(tone, self._TONES["info"])
+        colors = active_palette()
+        colour_key, background_key = self._TONE_KEYS.get(tone, self._TONE_KEYS["info"])
+        colour = getattr(colors, colour_key)
+        background = getattr(colors, background_key)
         self.setStyleSheet(
             f"QFrame {{ background: {background}; border: 1px solid {colour};"
             f" border-radius: 10px; }}"
@@ -259,11 +311,11 @@ class SyncIndicator(QFrame):
     """
 
     _STATES: ClassVar[dict[SyncStatus, tuple[str, str, str]]] = {
-        SyncStatus.SYNCED: ("●", "Synchronisé", "#16A34A"),
-        SyncStatus.SYNCING: ("⟳", "Synchronisation…", "#0B6FB8"),
-        SyncStatus.OFFLINE: ("⏳", "Hors ligne", "#B45309"),
-        SyncStatus.CONFLICT: ("⚠", "Conflits à résoudre", "#DC2626"),
-        SyncStatus.BLOCKED: ("⛔", "Synchronisation bloquée", "#DC2626"),
+        SyncStatus.SYNCED: ("●", "Synchronisé", "success"),
+        SyncStatus.SYNCING: ("⟳", "Synchronisation…", "primary"),
+        SyncStatus.OFFLINE: ("⏳", "Hors ligne", "warning"),
+        SyncStatus.CONFLICT: ("⚠", "Conflits à résoudre", "danger"),
+        SyncStatus.BLOCKED: ("⛔", "Synchronisation bloquée", "danger"),
     }
 
     clicked = pyqtSignal()
@@ -279,6 +331,9 @@ class SyncIndicator(QFrame):
 
         self._icon = QLabel()
         self._text = QLabel()
+        self._text.setMinimumWidth(0)
+        self._text.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._full_label = ""
         font = QFont()
         font.setPointSize(9)
         font.setWeight(QFont.Weight.DemiBold)
@@ -292,7 +347,8 @@ class SyncIndicator(QFrame):
     def set_state(
         self, status: SyncStatus, *, pending: int = 0, detail: str | None = None
     ) -> None:
-        icon, label, colour = self._STATES[status]
+        icon, label, colour_key = self._STATES[status]
+        colour = getattr(active_palette(), colour_key)
         if pending and status in (SyncStatus.OFFLINE, SyncStatus.SYNCING):
             label = f"{label} — {pending} en attente"
         elif status is SyncStatus.CONFLICT and pending:
@@ -302,13 +358,36 @@ class SyncIndicator(QFrame):
 
         self._icon.setText(icon)
         self._icon.setStyleSheet(f"color: {colour}; font-size: 14px; background: transparent;")
-        self._text.setText(label)
+        self._full_label = label
         self._text.setStyleSheet(f"color: {colour}; background: transparent;")
         self.setStyleSheet(
             f"QFrame#SyncBadge {{ background: {colour}1A; border: 1px solid {colour}44;"
             " border-radius: 14px; }"
         )
         self.setToolTip(detail or label)
+        self._update_label()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_label()
+
+    def _update_label(self) -> None:
+        layout = self.layout()
+        if layout is None:
+            return
+        available = max(
+            0,
+            self.width()
+            - layout.contentsMargins().left()
+            - layout.contentsMargins().right()
+            - self._icon.sizeHint().width()
+            - layout.spacing(),
+        )
+        self._text.setText(
+            self._text.fontMetrics().elidedText(
+                self._full_label, Qt.TextElideMode.ElideRight, available
+            )
+        )
 
     def mousePressEvent(self, event) -> None:
         self.clicked.emit()
@@ -366,6 +445,8 @@ def primary_button(text: str, on_click: Callable[[], None] | None = None) -> QPu
     if on_click:
         button.clicked.connect(on_click)
     return button
+
+
 
 
 def ghost_button(text: str, on_click: Callable[[], None] | None = None) -> QPushButton:

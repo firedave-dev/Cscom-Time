@@ -41,7 +41,15 @@ from cscom.reports.pdf.shift_table import (
 from cscom.services.context import AppContext
 from cscom.services.shift_service import ShiftService, ShiftWarning
 from cscom.ui.dialogs.badge_dialog import _open_file
-from cscom.ui.widgets.common import Card, KpiCard, ghost_button, notify, primary_button
+from cscom.ui.theme import active_palette, contrasting_text_color
+from cscom.ui.widgets.common import (
+    Card,
+    KpiCard,
+    ResponsiveCardGrid,
+    ghost_button,
+    notify,
+    primary_button,
+)
 
 EMPTY = "—"
 
@@ -62,7 +70,7 @@ class ShiftsView(QWidget):
         layout.setSpacing(16)
 
         layout.addLayout(self._build_header())
-        layout.addLayout(self._build_kpis())
+        layout.addWidget(self._build_kpis())
         layout.addWidget(self._build_toolbar())
         layout.addWidget(self._build_table(), 1)
         layout.addWidget(self._build_legend())
@@ -71,8 +79,9 @@ class ShiftsView(QWidget):
 
     # --- Construction --------------------------------------------------------
 
-    def _build_header(self) -> QHBoxLayout:
-        row = QHBoxLayout()
+    def _build_header(self) -> QVBoxLayout:
+        row = QVBoxLayout()
+        title_row = QHBoxLayout()
         titles = QVBoxLayout()
         titles.setSpacing(2)
         title = QLabel("Tableau de garde")
@@ -81,43 +90,56 @@ class ShiftsView(QWidget):
         self.subtitle.setObjectName("PageSubtitle")
         titles.addWidget(title)
         titles.addWidget(self.subtitle)
-        row.addLayout(titles)
-        row.addStretch()
+        title_row.addLayout(titles)
+        title_row.addStretch()
+        row.addLayout(title_row)
 
+        actions = QHBoxLayout()
+        actions.addStretch()
         if self.ctx.can("shift.plan"):
-            row.addWidget(ghost_button("Dupliquer la semaine précédente", self._duplicate))
+            actions.addWidget(
+                ghost_button("Dupliquer la semaine précédente", self._duplicate)
+            )
         if self.ctx.can("report.export_pdf"):
-            row.addWidget(primary_button("Imprimer le tableau", self._export_pdf))
+            actions.addWidget(primary_button("Imprimer le tableau", self._export_pdf))
+        if actions.count() > 1:
+            row.addLayout(actions)
         return row
 
-    def _build_kpis(self) -> QHBoxLayout:
-        row = QHBoxLayout()
-        row.setSpacing(14)
+    def _build_kpis(self) -> ResponsiveCardGrid:
         self.kpi_shifts = KpiCard("Gardes planifiées", "—")
         self.kpi_agents = KpiCard("Agents concernés", "—")
         self.kpi_gaps = KpiCard("Créneaux non couverts", "—")
         self.kpi_max = KpiCard("Charge maximale", "—")
-        for card in (self.kpi_shifts, self.kpi_agents, self.kpi_gaps, self.kpi_max):
-            row.addWidget(card)
-        return row
+        return ResponsiveCardGrid(
+            (self.kpi_shifts, self.kpi_agents, self.kpi_gaps, self.kpi_max)
+        )
 
     def _build_toolbar(self) -> QWidget:
         card = Card(padding=14)
+        controls = QVBoxLayout()
+        controls.setSpacing(10)
+        navigation = QHBoxLayout()
+        navigation.setSpacing(8)
+        previous = ghost_button("◀  Précédente", lambda: self._shift_week(-1))
+        previous.setToolTip("Semaine précédente")
+        navigation.addWidget(previous)
+        navigation.addWidget(ghost_button("Aujourd'hui", self._go_today))
+        following = ghost_button("Suivante  ▶", lambda: self._shift_week(1))
+        following.setToolTip("Semaine suivante")
+        navigation.addWidget(following)
+        navigation.addStretch()
+        controls.addLayout(navigation)
+
         row = QHBoxLayout()
-        row.setSpacing(10)
-
-        row.addWidget(ghost_button("◀  Semaine précédente", lambda: self._shift_week(-1)))
-        row.addWidget(ghost_button("Aujourd'hui", self._go_today))
-        row.addWidget(ghost_button("Semaine suivante  ▶", lambda: self._shift_week(1)))
-
-        row.addStretch()
         row.addWidget(QLabel("Service"))
         self.service_filter = QComboBox()
-        self.service_filter.setMinimumWidth(200)
+        self.service_filter.setMinimumWidth(170)
         self.service_filter.currentIndexChanged.connect(self.refresh)
-        row.addWidget(self.service_filter)
+        row.addWidget(self.service_filter, 1)
 
-        card.body().addLayout(row)
+        controls.addLayout(row)
+        card.body().addLayout(controls)
         return card
 
     def _build_table(self) -> QWidget:
@@ -190,6 +212,7 @@ class ShiftsView(QWidget):
         self.table.setRowCount(len(grid.employees))
 
         colours = {row.code: row.color or "#F59E0B" for row in self._types}
+        theme = active_palette()
 
         for row_index, employee in enumerate(grid.employees):
             name = QTableWidgetItem(
@@ -208,15 +231,15 @@ class ShiftsView(QWidget):
                 if code:
                     colour = QColor(colours.get(code, "#F59E0B"))
                     cell.setBackground(QBrush(colour))
-                    cell.setForeground(QBrush(QColor("#FFFFFF")))
+                    cell.setForeground(QBrush(contrasting_text_color(colour)))
                     font = cell.font()
                     font.setBold(True)
                     cell.setFont(font)
                 elif day.isoweekday() == 7:
-                    cell.setBackground(QBrush(QColor("#F1F5F9")))
-                    cell.setForeground(QBrush(QColor("#94A3B8")))
+                    cell.setBackground(QBrush(QColor(theme.surface_alt)))
+                    cell.setForeground(QBrush(QColor(theme.text_muted)))
                 else:
-                    cell.setForeground(QBrush(QColor("#CBD5E1")))
+                    cell.setForeground(QBrush(QColor(theme.border_strong)))
 
                 self.table.setItem(row_index, column_index, cell)
 
@@ -232,8 +255,10 @@ class ShiftsView(QWidget):
 
         for row in self._types:
             chip = QLabel(f"  {row.code}  ")
+            colour = QColor(row.color or "#F59E0B")
             chip.setStyleSheet(
-                f"background: {row.color or '#F59E0B'}; color: white;"
+                f"background: {colour.name()}; "
+                f"color: {contrasting_text_color(colour).name()};"
                 " border-radius: 5px; font-weight: 700; padding: 3px 8px;"
             )
             self.legend_row.addWidget(chip)

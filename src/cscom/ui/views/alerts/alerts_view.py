@@ -25,15 +25,17 @@ from PyQt6.QtWidgets import (
 )
 from sqlalchemy.engine import Row
 
-from cscom.core.clock import parse_iso
+from cscom.core.clock import parse_iso, to_local
 from cscom.core.enums import Severity
 from cscom.data.database import connection, transaction
 from cscom.services.alert_service import AlertService
 from cscom.services.context import AppContext
+from cscom.ui.formatting import format_display_datetime
 from cscom.ui.widgets.common import (
     Card,
     EmptyState,
     KpiCard,
+    ResponsiveCardGrid,
     StatusPill,
     ghost_button,
     notify,
@@ -75,7 +77,7 @@ class AlertsView(QWidget):
         layout.setSpacing(16)
 
         layout.addLayout(self._build_header())
-        layout.addLayout(self._build_kpis())
+        layout.addWidget(self._build_kpis())
         layout.addWidget(self._build_toolbar())
         layout.addWidget(self._build_table(), 1)
         layout.addWidget(self._build_detail())
@@ -101,16 +103,14 @@ class AlertsView(QWidget):
         row.addWidget(ghost_button("Réévaluer maintenant", self._reevaluate))
         return row
 
-    def _build_kpis(self) -> QHBoxLayout:
-        row = QHBoxLayout()
-        row.setSpacing(14)
+    def _build_kpis(self) -> ResponsiveCardGrid:
         self.kpi_critical = KpiCard("Critiques", "—")
         self.kpi_warning = KpiCard("À surveiller", "—")
         self.kpi_info = KpiCard("Informations", "—")
         self.kpi_new = KpiCard("Jamais consultées", "—")
-        for card in (self.kpi_critical, self.kpi_warning, self.kpi_info, self.kpi_new):
-            row.addWidget(card)
-        return row
+        return ResponsiveCardGrid(
+            (self.kpi_critical, self.kpi_warning, self.kpi_info, self.kpi_new)
+        )
 
     def _build_toolbar(self) -> QWidget:
         card = Card(padding=14)
@@ -394,6 +394,5 @@ def _when(iso: str | None) -> str:
     moment = parse_iso(iso)
     if moment is None:
         return "—"
-    from cscom.core.clock import to_local
 
-    return to_local(moment).strftime("%d/%m/%Y à %H:%M")
+    return format_display_datetime(to_local(moment), separator=" à ")

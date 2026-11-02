@@ -13,6 +13,7 @@ from typing import Any
 
 from PyQt6.QtCore import QDate, Qt
 from PyQt6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDateEdit,
@@ -68,8 +69,17 @@ class EmployeeFormDialog(QDialog):
         self.setWindowTitle(
             "Modifier la fiche" if employee is not None else "Nouvel employé"
         )
-        self.setMinimumSize(560, 440)
+        self.setMinimumSize(420, 360)
         self.setObjectName("Root")
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            self.resize(
+                min(920, max(420, int(available.width() * 0.88))),
+                min(780, max(360, int(available.height() * 0.90))),
+            )
+        else:
+            self.resize(820, 680)
 
         self._services: list[Row] = []
         self._positions: list[Row] = []
@@ -126,10 +136,14 @@ class EmployeeFormDialog(QDialog):
 
     def _build_identity_tab(self) -> QWidget:
         page = QWidget()
+        page.setObjectName("FormPage")
         form = QFormLayout(page)
         form.setContentsMargins(18, 18, 18, 18)
         form.setSpacing(12)
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        form.setHorizontalSpacing(16)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
         self.last_name = QLineEdit()
         self.last_name.setPlaceholderText("DIARRA")
@@ -170,10 +184,14 @@ class EmployeeFormDialog(QDialog):
 
     def _build_job_tab(self) -> QWidget:
         page = QWidget()
+        page.setObjectName("FormPage")
         form = QFormLayout(page)
         form.setContentsMargins(18, 18, 18, 18)
         form.setSpacing(12)
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        form.setHorizontalSpacing(16)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
         self.matricule = QLineEdit()
         self.matricule.setPlaceholderText("Attribué automatiquement")
@@ -229,10 +247,14 @@ class EmployeeFormDialog(QDialog):
 
     def _build_contact_tab(self) -> QWidget:
         page = QWidget()
+        page.setObjectName("FormPage")
         form = QFormLayout(page)
         form.setContentsMargins(18, 18, 18, 18)
         form.setSpacing(12)
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        form.setHorizontalSpacing(16)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
         self.phone = QLineEdit()
         self.phone.setPlaceholderText("+223 76 00 00 00")
@@ -258,7 +280,7 @@ class EmployeeFormDialog(QDialog):
 
         self.notes = QPlainTextEdit()
         self.notes.setPlaceholderText("Observations éventuelles")
-        self.notes.setMaximumHeight(90)
+        self.notes.setMinimumHeight(90)
         form.addRow("Notes", self.notes)
 
         return page

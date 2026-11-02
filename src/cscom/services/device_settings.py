@@ -25,6 +25,8 @@ CAMERA_LABEL = "camera.label"
 FACE_THRESHOLD = "face.threshold"
 AUDIO_ENABLED = "audio.enabled"
 AUDIO_VOLUME = "audio.volume"
+AUDIO_DISCREET = "audio.discreet"
+AUDIO_VOICE = "audio.voice"
 
 _DEFINITIONS: dict[str, dict[str, Any]] = {
     CAMERA_INDEX: {
@@ -54,6 +56,18 @@ _DEFINITIONS: dict[str, dict[str, Any]] = {
     AUDIO_VOLUME: {
         "label": "Volume des annonces vocales",
         "value_type": "int",
+        "category": "general",
+        "is_synced": False,
+    },
+    AUDIO_DISCREET: {
+        "label": "Mode discret des annonces vocales",
+        "value_type": "bool",
+        "category": "general",
+        "is_synced": False,
+    },
+    AUDIO_VOICE: {
+        "label": "Voix des annonces vocales",
+        "value_type": "string",
         "category": "general",
         "is_synced": False,
     },
@@ -147,6 +161,19 @@ def audio_settings(conn: Connection) -> tuple[bool, int]:
     except (TypeError, ValueError):
         volume = 80
     return enabled, max(0, min(100, volume))
+
+
+def audio_preferences(conn: Connection) -> tuple[bool, int, bool, str | None]:
+    enabled, volume = audio_settings(conn)
+    discreet_value = get(conn, AUDIO_DISCREET, "true")
+    discreet = str(discreet_value).strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+    voice_id = get(conn, AUDIO_VOICE) or None
+    return enabled, volume, discreet, voice_id
 
 
 def resolve_camera_index() -> int | None:

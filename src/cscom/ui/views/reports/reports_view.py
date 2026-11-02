@@ -66,35 +66,42 @@ class ReportsView(QWidget):
         card = Card()
         card.add_title("Période", "Les dates s'ajustent au choix, et restent modifiables.")
 
-        row = QHBoxLayout()
-        row.setSpacing(12)
+        controls = QVBoxLayout()
+        controls.setSpacing(8)
+        dates = QHBoxLayout()
+        dates.setSpacing(8)
 
         self.period = QComboBox()
         for value in Period:
             self.period.addItem(value.label, value.value)
         self.period.setCurrentIndex(2)  # Mois
         self.period.currentIndexChanged.connect(self._apply_period)
-        row.addWidget(self.period)
+        dates.addWidget(self.period, 1)
 
-        row.addWidget(QLabel("Du"))
+        dates.addWidget(QLabel("Du"))
         self.start = QDateEdit(QDate.currentDate())
         self.start.setCalendarPopup(True)
         self.start.setDisplayFormat("dd/MM/yyyy")
-        row.addWidget(self.start)
+        self.start.setMinimumWidth(125)
+        dates.addWidget(self.start)
 
-        row.addWidget(QLabel("Au"))
+        dates.addWidget(QLabel("Au"))
         self.end = QDateEdit(QDate.currentDate())
         self.end.setCalendarPopup(True)
         self.end.setDisplayFormat("dd/MM/yyyy")
-        row.addWidget(self.end)
+        self.end.setMinimumWidth(125)
+        dates.addWidget(self.end)
+        dates.addStretch()
+        controls.addLayout(dates)
 
-        row.addStretch()
-        row.addWidget(QLabel("Service"))
+        service_row = QHBoxLayout()
+        service_row.addWidget(QLabel("Service"))
         self.service_filter = QComboBox()
-        self.service_filter.setMinimumWidth(180)
-        row.addWidget(self.service_filter)
+        self.service_filter.setMinimumWidth(150)
+        service_row.addWidget(self.service_filter, 1)
+        controls.addLayout(service_row)
 
-        card.body().addLayout(row)
+        card.body().addLayout(controls)
         self._apply_period()
         return card
 
@@ -137,6 +144,7 @@ class ReportsView(QWidget):
         texts.setSpacing(1)
         heading = QLabel(title)
         heading.setObjectName("CardTitle")
+        heading.setWordWrap(True)
         note = QLabel(description)
         note.setObjectName("Muted")
         note.setWordWrap(True)
@@ -146,7 +154,7 @@ class ReportsView(QWidget):
 
         if with_employee:
             self.employee_picker = QComboBox()
-            self.employee_picker.setMinimumWidth(220)
+            self.employee_picker.setMinimumWidth(170)
             row.addWidget(self.employee_picker)
 
         button = (
@@ -154,7 +162,7 @@ class ReportsView(QWidget):
             if not with_employee
             else ghost_button("Générer", handler)
         )
-        button.setMinimumWidth(110)
+        button.setMinimumWidth(96)
         row.addWidget(button, alignment=Qt.AlignmentFlag.AlignVCenter)
         return row
 

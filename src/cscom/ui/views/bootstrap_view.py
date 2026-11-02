@@ -20,9 +20,11 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -69,7 +71,7 @@ class BootstrapDialog(QDialog):
         self.result_data: BootstrapResult | None = None
 
         self.setWindowTitle("Installation — CSCOM Socoura")
-        self.setMinimumWidth(620)
+        self.setMinimumSize(480, 360)
         self.setObjectName("Root")
 
         self._layout = QVBoxLayout(self)
@@ -157,7 +159,7 @@ class BootstrapDialog(QDialog):
         self.error.setVisible(False)
         body.addWidget(self.error)
 
-        self._layout.addWidget(card)
+        self._add_scrollable(card)
 
         buttons = QHBoxLayout()
         buttons.addStretch()
@@ -229,7 +231,7 @@ class BootstrapDialog(QDialog):
 
     def _show_credentials(self, result: BootstrapResult) -> None:
         self._clear_layout()
-        self.setMinimumWidth(680)
+        self.setMinimumWidth(480)
 
         if not result.accounts:
             title = QLabel("Poste relié à l'API centrale")
@@ -272,42 +274,37 @@ class BootstrapDialog(QDialog):
             role.setObjectName("CardTitle")
             body.addWidget(role)
 
-            row = QHBoxLayout()
-            row.setSpacing(16)
-
-            identifier_block = QVBoxLayout()
-            identifier_block.setSpacing(3)
-            identifier_block.addWidget(self._field_caption("IDENTIFIANT"))
-            identifier_block.addWidget(self._credential_field(account.username))
-            row.addLayout(identifier_block, 1)
-
-            password_block = QVBoxLayout()
-            password_block.setSpacing(3)
-            password_block.addWidget(self._field_caption("MOT DE PASSE PROVISOIRE"))
-            password_block.addWidget(self._credential_field(account.temporary_password))
-            row.addLayout(password_block, 1)
-
-            copy_block = QVBoxLayout()
-            copy_block.setSpacing(3)
-            copy_block.addWidget(QLabel(" "))
-            copy_block.addWidget(
+            credential_fields = QVBoxLayout()
+            credential_fields.setSpacing(6)
+            credential_fields.addWidget(self._field_caption("IDENTIFIANT"))
+            credential_fields.addWidget(self._credential_field(account.username))
+            credential_fields.addWidget(self._field_caption("MOT DE PASSE PROVISOIRE"))
+            credential_fields.addWidget(
+                self._credential_field(account.temporary_password)
+            )
+            credential_fields.addWidget(
                 ghost_button(
                     "Copier les deux",
                     lambda _=False, a=account: self._copy_account(a),
-                )
+                ),
+                alignment=Qt.AlignmentFlag.AlignLeft,
             )
-            row.addLayout(copy_block)
+            body.addLayout(credential_fields)
 
-            body.addLayout(row)
+        self._add_scrollable(card)
 
-        self._layout.addWidget(card)
+        copy_buttons = QHBoxLayout()
+        copy_buttons.addWidget(ghost_button("Tout copier", self._copy_credentials))
+        copy_buttons.addWidget(
+            ghost_button("Enregistrer dans un fichier…", self._save_credentials)
+        )
+        copy_buttons.addStretch()
+        self._layout.addLayout(copy_buttons)
 
-        buttons = QHBoxLayout()
-        buttons.addWidget(ghost_button("Tout copier", self._copy_credentials))
-        buttons.addWidget(ghost_button("Enregistrer dans un fichier…", self._save_credentials))
-        buttons.addStretch()
-        buttons.addWidget(primary_button("J'ai noté, continuer", self.accept))
-        self._layout.addLayout(buttons)
+        continue_row = QHBoxLayout()
+        continue_row.addStretch()
+        continue_row.addWidget(primary_button("J'ai noté, continuer", self.accept))
+        self._layout.addLayout(continue_row)
 
     @staticmethod
     def _field_caption(text: str) -> QLabel:
@@ -384,6 +381,14 @@ class BootstrapDialog(QDialog):
                 widget.deleteLater()
             elif item.layout() is not None:
                 _delete_layout(item.layout())
+
+    def _add_scrollable(self, widget: QWidget) -> None:
+        scroll = QScrollArea()
+        scroll.setWidget(widget)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setMinimumHeight(140)
+        self._layout.addWidget(scroll, 1)
 
     @staticmethod
     def _label(text: str) -> QLabel:

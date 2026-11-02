@@ -15,7 +15,8 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 
-from PyQt6.QtGui import QColor, QFont, QFontDatabase
+from PyQt6.QtCore import QLocale
+from PyQt6.QtGui import QColor, QFont, QFontDatabase, QPalette
 from PyQt6.QtWidgets import QApplication
 
 
@@ -63,13 +64,13 @@ LIGHT = Palette(
     primary_hover="#0A63A5",
     primary_pressed="#095A96",
     primary_soft="#E7F1FA",
-    success="#16A34A",
+    success="#166534",
     success_soft="#E8F6EE",
-    warning="#B45309",
+    warning="#92400E",
     warning_soft="#FEF3E2",
-    danger="#DC2626",
+    danger="#B91C1C",
     danger_soft="#FDECEC",
-    info="#0284C7",
+    info="#0369A1",
     border="#E3E8EF",
     border_strong="#CBD5E1",
     focus="#7CB8E8",
@@ -110,6 +111,16 @@ _QSS = """
 
 QWidget#Root, QMainWindow, QDialog {{
     background: {bg};
+    color: {text};
+}}
+
+QAbstractScrollArea, QScrollArea {{
+    background: {surface};
+    color: {text};
+}}
+QScrollArea > QWidget > QWidget, QWidget#FormPage {{
+    background: {surface};
+    color: {text};
 }}
 
 /* ------------------------------------------------------------------ Cartes */
@@ -160,6 +171,13 @@ QFrame#Sidebar {{
     background: {sidebar};
     border: none;
 }}
+QScrollArea#SidebarNavigation {{
+    background: transparent;
+    border: none;
+}}
+QScrollArea#SidebarNavigation > QWidget > QWidget {{
+    background: transparent;
+}}
 QLabel#BrandName {{
     color: #FFFFFF;
     font-size: 15px;
@@ -174,7 +192,7 @@ QPushButton#NavItem {{
     border: none;
     border-radius: 8px;
     color: rgba(255, 255, 255, 0.78);
-    padding: 11px 14px;
+    padding: 10px 8px;
     text-align: left;
     font-size: 14px;
     font-weight: 500;
@@ -216,9 +234,9 @@ QPushButton#Primary {{
 QPushButton#Primary:hover {{ background: {primary_hover}; border-color: {primary_hover}; }}
 QPushButton#Primary:pressed {{ background: {primary_pressed}; }}
 QPushButton#Primary:disabled {{
-    background: {border_strong};
-    border-color: {border_strong};
-    color: {surface};
+    background: {surface_alt};
+    border-color: {border};
+    color: {text_muted};
 }}
 
 QPushButton#Danger {{
@@ -256,6 +274,7 @@ QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDate
     selection-color: #FFFFFF;
     min-height: 20px;
 }}
+QDateEdit {{ min-width: 120px; }}
 QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QComboBox:focus,
 QSpinBox:focus, QDoubleSpinBox:focus, QDateEdit:focus, QTimeEdit:focus {{
     border: 2px solid {primary};
@@ -408,6 +427,16 @@ QTabWidget::pane {{
     background: {surface};
     top: -1px;
 }}
+QCalendarWidget QWidget {{
+    background: {surface};
+    color: {text};
+}}
+QCalendarWidget QToolButton {{
+    background: {surface};
+    color: {text};
+    border: none;
+    padding: 5px;
+}}
 QTabBar::tab {{
     background: transparent;
     color: {text_muted};
@@ -428,6 +457,7 @@ QToolTip {{
     padding: 6px 9px;
 }}
 QFrame#Separator {{ background: {border}; max-height: 1px; border: none; }}
+QFrame#VerticalSeparator {{ background: {border}; max-width: 1px; border: none; }}
 QProgressBar {{
     background: {surface_alt};
     border: none;
@@ -436,6 +466,15 @@ QProgressBar {{
     text-align: center;
 }}
 QProgressBar::chunk {{ background: {primary}; border-radius: 4px; }}
+QProgressBar#KioskConfirmBar {{
+    background: {success_soft};
+    border: none;
+    border-radius: 4px;
+}}
+QProgressBar#KioskConfirmBar::chunk {{
+    background: {success};
+    border-radius: 4px;
+}}
 QMenu {{
     background: {surface};
     border: 1px solid {border_strong};
@@ -455,6 +494,17 @@ QFrame#KioskHeader {{
     background: {primary};
     border: none;
 }}
+QLabel#KioskTitle {{
+    color: #FFFFFF;
+    font-size: 21px;
+    font-weight: 700;
+    background: transparent;
+}}
+QLabel#KioskClock {{
+    color: rgba(255, 255, 255, 0.92);
+    font-size: 22px;
+    background: transparent;
+}}
 
 QFrame#KioskFooter {{
     background: {surface};
@@ -473,6 +523,33 @@ QLabel#KioskPreview {{
     border: 1px solid {border_strong};
     border-radius: 18px;
     color: {text_muted};
+}}
+QLabel#KioskIcon {{ font-size: 72px; background: transparent; }}
+QLabel#KioskHeadline {{
+    font-size: 30px;
+    font-weight: 800;
+    color: {text};
+    background: transparent;
+}}
+QLabel#KioskSubline {{
+    font-size: 20px;
+    color: {text_muted};
+    background: transparent;
+}}
+QLabel#KioskExtra {{
+    font-size: 17px;
+    color: {text_muted};
+    background: transparent;
+}}
+QLabel#KioskHint {{
+    color: {text_muted};
+    font-size: 15px;
+    background: transparent;
+}}
+QLabel#FaceEnrollStatus {{
+    font-size: 17px;
+    font-weight: 600;
+    color: {primary};
 }}
 
 /* Motifs d'incident : de grands boutons qu'on vise sans souris. */
@@ -502,9 +579,72 @@ def palette_for(theme: str) -> Palette:
     return DARK if theme == "dark" else LIGHT
 
 
+def active_palette() -> Palette:
+    app = QApplication.instance()
+    theme = str(app.property("cscomTheme") or "light") if app is not None else "light"
+    return palette_for(theme)
+
+
+def contrasting_text_color(background: QColor) -> QColor:
+    """Choose near-black or white text with the stronger WCAG contrast."""
+    channels = [background.red(), background.green(), background.blue()]
+
+    def luminance(channel: int) -> float:
+        value = channel / 255
+        return value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+
+    lightness = (
+        0.2126 * luminance(channels[0])
+        + 0.7152 * luminance(channels[1])
+        + 0.0722 * luminance(channels[2])
+    )
+    white_contrast = 1.05 / (lightness + 0.05)
+    dark_contrast = (lightness + 0.05) / 0.05
+    return QColor("#FFFFFF" if white_contrast >= dark_contrast else "#111827")
+
+
+def configure_display_locale() -> QLocale:
+    """Use French for Qt controls without changing stored date formats."""
+    locale = QLocale(QLocale.Language.French, QLocale.Country.Mali)
+    QLocale.setDefault(locale)
+    return locale
+
+
 def apply_theme(app: QApplication, theme: str = "light") -> Palette:
     """Applique le thème à toute l'application et renvoie la palette active."""
     palette = palette_for(theme)
+    qt_palette = QPalette()
+    colors = {
+        QPalette.ColorRole.Window: palette.bg,
+        QPalette.ColorRole.WindowText: palette.text,
+        QPalette.ColorRole.Base: palette.surface,
+        QPalette.ColorRole.AlternateBase: palette.surface_alt,
+        QPalette.ColorRole.Text: palette.text,
+        QPalette.ColorRole.Button: palette.surface,
+        QPalette.ColorRole.ButtonText: palette.text,
+        QPalette.ColorRole.Highlight: palette.primary,
+        QPalette.ColorRole.HighlightedText: palette.text_inverse,
+        QPalette.ColorRole.ToolTipBase: palette.sidebar,
+        QPalette.ColorRole.ToolTipText: palette.text_inverse,
+        QPalette.ColorRole.Link: palette.primary,
+        QPalette.ColorRole.PlaceholderText: palette.text_muted,
+        QPalette.ColorRole.BrightText: palette.danger,
+        QPalette.ColorRole.Mid: palette.border_strong,
+        QPalette.ColorRole.Shadow: palette.border,
+    }
+    for role, color in colors.items():
+        qt_palette.setColor(role, QColor(color))
+
+    for role in (
+        QPalette.ColorRole.WindowText,
+        QPalette.ColorRole.Text,
+        QPalette.ColorRole.ButtonText,
+        QPalette.ColorRole.PlaceholderText,
+    ):
+        qt_palette.setColor(QPalette.ColorGroup.Disabled, role, QColor(palette.text_muted))
+
+    app.setPalette(qt_palette)
+    app.setProperty("cscomTheme", theme)
     app.setStyleSheet(build_stylesheet(palette))
 
     font = QFont(_first_available(("Segoe UI", "Inter", "Noto Sans", "Arial")), 10)

@@ -30,6 +30,9 @@ datas = [
 hiddenimports = [
     "cscom.biometrics.face_opencv",
     "cscom.sync.backend",
+    "pythoncom",
+    "pywintypes",
+    "win32com.client",
     *collect_submodules("alembic"),
     *collect_submodules("sqlalchemy.dialects.sqlite"),
 ]

@@ -59,7 +59,7 @@ de mot de passe doit rester visible.
 | 3 | Congés et absences | **livré** |
 | 4 | Gardes : planning + tableau hebdomadaire imprimable | **livré** |
 | 5 | Rapports, PDF, statistiques, graphiques | **livré** |
-| 6 | API centrale, autorisations par rôle, synchronisation et journalisation Discord | **implémenté, tests automatisés réussis** |
+| 6 | API centrale, autorisations par rôle, gestion des postes et synchronisation | **implémenté, tests automatisés réussis** |
 | 7 | Empaquetage, installeur, lancement au démarrage | **recettes livrées, build à lancer** |
 
 ### Mise en service
@@ -69,13 +69,15 @@ de mot de passe doit rester visible.
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements-api.txt
 $env:CSCOM_MONGO_URI = "mongodb+srv://…"
-$env:CSCOM_API_ADMIN_TOKEN = "<secret aléatoire long>"
 .\.venv\Scripts\python.exe -m cscom.api
 ```
 
 Le service écoute sur `127.0.0.1:8000` par défaut. Publiez-le derrière un
 reverse proxy HTTPS et limitez l'accès MongoDB à l'adresse IP du serveur API.
-L'URI MongoDB ne doit jamais être configurée sur les postes utilisateurs.
+L'URI MongoDB ne doit jamais être configurée sur les postes utilisateurs. La
+gestion des postes dans l'application est réservée à une session centrale du
+compte développeur ; aucun jeton administrateur global n'est distribué aux
+clients.
 
 **2. Préparer les comptes et postes** depuis un poste d'administration fiable :
 
@@ -106,8 +108,21 @@ sur une installation existante ; les données SQLite locales sont conservées.
 
 **4. Dans l'application** — compte développeur → Administration :
 - *API centrale* : coller l'URL HTTPS, « Tester la connexion », enregistrer ;
+- *Postes centraux* : rechercher et filtrer les postes, consulter leur activité
+  et leur historique, provisionner un poste, révoquer ou réémettre un code.
+  Un code d'activation n'est présenté qu'une fois ; une révocation invalide
+  immédiatement les sessions centrales et le jeton du poste ;
 - *Discord* : coller les adresses de webhook, « Envoyer un message de test » ;
-- *Paramètres* : choisir la caméra du poste et le seuil facial.
+- *Paramètres* : choisir la caméra, le seuil facial, le volume, la voix Windows
+  et le mode discret des annonces audio.
+
+Le kiosque annonce hors ligne « Bienvenue ! » après une arrivée enregistrée et
+« Au revoir ! » après un départ définitif enregistré. Le mode discret, activé
+par défaut, ne prononce ni nom ni retard. Le mode détaillé est local au poste et
+annonce les noms et catégories de retard uniquement après validation du
+mouvement. Les voix utilisent SAPI/pywin32 déjà fourni avec l'application,
+sans téléchargement ni service externe ; les retours visuels restent présents
+si aucun périphérique audio n'est disponible.
 
 La révocation prend effet au prochain contact API. Hors ligne, les pointages et
 autres écritures restent locaux et sont conservés ; un poste dont la révocation
@@ -170,7 +185,8 @@ Documents de conception : [`docs/`](docs/)
 |---|---|
 | Tableau de bord | présents, retards, absents du jour ; tendance sur 30 jours |
 | Employés | fiches, badges QR, enregistrement du visage, sortie des effectifs |
-| Pointage (kiosque) | badge + visage, plein écran, signalement d'incident |
+| Pointage (kiosque) | badge + visage, plein écran, signalement d'incident, annonces audio hors ligne |
+| Administration | comptes, synchronisation, postes centraux (développeur), réglages par poste |
 | Congés | demandes, validation, soldes reconstruits depuis le journal |
 | Gardes | grille hebdomadaire éditable, duplication, export A4 paysage |
 | Rapports | fiche individuelle, synthèse de période, rapport d'activité |

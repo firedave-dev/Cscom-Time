@@ -15,10 +15,12 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -48,7 +50,7 @@ class IncidentDialog(QDialog):
         self._selected: IncidentType | None = None
 
         self.setWindowTitle("Signaler un problème")
-        self.setMinimumWidth(620)
+        self.setMinimumSize(460, 360)
         self.setObjectName("Root")
 
         layout = QVBoxLayout(self)
@@ -56,7 +58,7 @@ class IncidentDialog(QDialog):
         layout.setSpacing(16)
 
         title = QLabel("Que s'est-il passé ?")
-        title.setStyleSheet("font-size: 26px; font-weight: 700; color: #0F172A;")
+        title.setObjectName("PageTitle")
         layout.addWidget(title)
 
         note = QLabel(
@@ -69,18 +71,26 @@ class IncidentDialog(QDialog):
 
         self._group = QButtonGroup(self)
         self._group.setExclusive(True)
-        grid = QVBoxLayout()
+        choices = QWidget()
+        grid = QVBoxLayout(choices)
+        grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(8)
         for choice in _CHOICES:
             button = QPushButton(choice.label)
             button.setCheckable(True)
             button.setObjectName("ChoiceButton")
-            button.setMinimumHeight(52)
+            button.setMinimumHeight(46)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.clicked.connect(lambda _, c=choice: self._select(c))
             self._group.addButton(button)
             grid.addWidget(button)
-        layout.addLayout(grid)
+        scroll = QScrollArea()
+        scroll.setWidget(choices)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setMinimumHeight(150)
+        scroll.setMaximumHeight(220)
+        layout.addWidget(scroll, 1)
 
         self.name_hint = QLabel("Précisions (nom de l'agent, circonstances)")
         self.name_hint.setObjectName("FieldLabel")
@@ -90,7 +100,7 @@ class IncidentDialog(QDialog):
         self.description.setPlaceholderText(
             "Ex : Mme DIARRA a oublié son badge à la maison, arrivée à 07h50."
         )
-        self.description.setMinimumHeight(90)
+        self.description.setMinimumHeight(72)
         layout.addWidget(self.description)
 
         self.error = QLabel()

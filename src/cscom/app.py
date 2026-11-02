@@ -27,7 +27,7 @@ from cscom.services.bootstrap_service import BootstrapService
 from cscom.services.context import AppContext, load_or_create_device
 from cscom.ui.main_window import MainWindow
 from cscom.ui.splash import SplashScreen, splash_stylesheet
-from cscom.ui.theme import apply_theme
+from cscom.ui.theme import apply_theme, configure_display_locale
 from cscom.ui.views.bootstrap_view import BootstrapDialog
 from cscom.ui.views.login_view import LoginDialog
 from cscom.ui.widgets.common import emblem_icon
@@ -68,6 +68,7 @@ def run() -> int:
     QApplication.setApplicationName(APP_NAME)
     QApplication.setApplicationVersion(APP_VERSION)
     QApplication.setOrganizationName(APP_PUBLISHER)
+    configure_display_locale()
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )

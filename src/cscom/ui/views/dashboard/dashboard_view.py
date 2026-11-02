@@ -6,8 +6,8 @@ et ce qui attend une décision. Le reste est à un clic.
 
 from __future__ import annotations
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from cscom.core.clock import local_now, local_today
 from cscom.core.rules.attendance_rules import format_duration
@@ -15,7 +15,8 @@ from cscom.data.database import connection
 from cscom.reports.charts import chart_factory
 from cscom.services.context import AppContext
 from cscom.services.stats_service import Period, StatsService
-from cscom.ui.widgets.common import Card, EmptyState, KpiCard
+from cscom.ui.formatting import format_display_datetime
+from cscom.ui.widgets.common import Card, EmptyState, KpiCard, ResponsiveCardGrid
 
 
 class DashboardView(QWidget):
@@ -24,6 +25,11 @@ class DashboardView(QWidget):
         self.ctx = context
         self.service = StatsService(context)
         self._chart_path = None
+        self._series = []
+        self._chart_resize_timer = QTimer(self)
+        self._chart_resize_timer.setSingleShot(True)
+        self._chart_resize_timer.setInterval(180)
+        self._chart_resize_timer.timeout.connect(lambda: self._draw_chart(self._series))
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(26, 22, 26, 22)
@@ -39,29 +45,25 @@ class DashboardView(QWidget):
         header.addWidget(self.subtitle)
         layout.addLayout(header)
 
-        layout.addLayout(self._build_today())
+        layout.addWidget(self._build_today())
         layout.addWidget(self._build_chart(), 1)
-        layout.addLayout(self._build_month())
+        layout.addWidget(self._build_month())
 
         self.refresh()
 
-    def _build_today(self) -> QHBoxLayout:
-        row = QHBoxLayout()
-        row.setSpacing(14)
+    def _build_today(self) -> ResponsiveCardGrid:
         self.kpi_present = KpiCard("Présents aujourd'hui", "—")
         self.kpi_late = KpiCard("En retard", "—")
         self.kpi_absent = KpiCard("Absents", "—")
         self.kpi_leave = KpiCard("En congé", "—")
         self.kpi_todo = KpiCard("À traiter", "—")
-        for card in (
+        return ResponsiveCardGrid((
             self.kpi_present,
             self.kpi_late,
             self.kpi_absent,
             self.kpi_leave,
             self.kpi_todo,
-        ):
-            row.addWidget(card)
-        return row
+        ))
 
     def _build_chart(self) -> QWidget:
         card = Card()
@@ -80,21 +82,17 @@ class DashboardView(QWidget):
         card.body().addWidget(self.chart_empty)
         return card
 
-    def _build_month(self) -> QHBoxLayout:
-        row = QHBoxLayout()
-        row.setSpacing(14)
+    def _build_month(self) -> ResponsiveCardGrid:
         self.kpi_rate = KpiCard("Taux de présence du mois", "—")
         self.kpi_late_total = KpiCard("Retards cumulés du mois", "—")
         self.kpi_unjustified = KpiCard("Absences non justifiées", "—")
         self.kpi_headcount = KpiCard("Effectif", "—")
-        for card in (
+        return ResponsiveCardGrid((
             self.kpi_rate,
             self.kpi_late_total,
             self.kpi_unjustified,
             self.kpi_headcount,
-        ):
-            row.addWidget(card)
-        return row
+        ))
 
     # --- Données -------------------------------------------------------------
 
@@ -109,7 +107,9 @@ class DashboardView(QWidget):
             series = self.service.daily_series(conn, trend_start, today)
 
         self.subtitle.setText(
-            local_now().strftime("%A %d %B %Y").capitalize()
+            format_display_datetime(
+                local_now(), weekday=True, include_time=False
+            )
             + f" — {month.headcount} agent(s) en activité"
         )
 
@@ -131,7 +131,13 @@ class DashboardView(QWidget):
 
         self._draw_chart(series)
 
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self._series:
+            self._chart_resize_timer.start()
+
     def _draw_chart(self, series) -> None:
+        self._series = series
         if not series:
             self.chart.setVisible(False)
             self.chart_empty.setVisible(True)
@@ -149,8 +155,10 @@ class DashboardView(QWidget):
         self._chart_path = path
         pixmap = chart_factory.to_pixmap(path)
         self.chart.setPixmap(
-            pixmap.scaledToWidth(
-                max(600, self.width() - 120), Qt.TransformationMode.SmoothTransformation
+            pixmap.scaled(
+                self.chart.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
             )
         )
 

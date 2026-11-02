@@ -17,9 +17,12 @@ from cscom.services.auth_service import AuthService
 from cscom.services.bootstrap_service import BootstrapService
 from cscom.services.context import AppContext
 from cscom.services.device_settings import (
+    AUDIO_DISCREET,
     AUDIO_ENABLED,
+    AUDIO_VOICE,
     AUDIO_VOLUME,
     CAMERA_INDEX,
+    audio_preferences,
     audio_settings,
     camera_index,
     camera_label,
@@ -112,16 +115,21 @@ def test_threshold_is_read_back(poste: AppContext) -> None:
 def test_audio_settings_are_local_and_clamped(poste: AppContext) -> None:
     with connection() as conn:
         assert audio_settings(conn) == (True, 80)
+        assert audio_preferences(conn) == (True, 80, True, None)
 
     with transaction() as conn:
         set_value(conn, AUDIO_ENABLED, "false")
         set_value(conn, AUDIO_VOLUME, "120")
+        set_value(conn, AUDIO_DISCREET, "false")
+        set_value(conn, AUDIO_VOICE, "voice-id")
 
     with connection() as conn:
         assert audio_settings(conn) == (False, 100)
+        assert audio_preferences(conn) == (False, 100, False, "voice-id")
         settings = conn.execute(select(schema.app_settings)).all()
-    audio_rows = {row.key: row for row in settings if row.key in (AUDIO_ENABLED, AUDIO_VOLUME)}
-    assert len(audio_rows) == 2
+    audio_keys = (AUDIO_ENABLED, AUDIO_VOLUME, AUDIO_DISCREET, AUDIO_VOICE)
+    audio_rows = {row.key: row for row in settings if row.key in audio_keys}
+    assert len(audio_rows) == len(audio_keys)
     assert all(not row.is_synced for row in audio_rows.values())
 
 

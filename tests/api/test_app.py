@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi.testclient import TestClient
 
-from cscom.api.app import create_app
+from cscom.api.app import _public_data, create_app
 from cscom.core.security.activation import secret_digest
 from cscom.core.security.passwords import hash_password
 from cscom.sync.backend import PushResult
@@ -13,14 +13,31 @@ from cscom.sync.backend import PushResult
 
 class _Devices:
     def __init__(self) -> None:
-        self.document: dict | None = None
+        self.documents: list[dict] = []
+
+    @property
+    def document(self) -> dict | None:
+        return self.documents[0] if self.documents else None
+
+    @document.setter
+    def document(self, value: dict | None) -> None:
+        self.documents = [] if value is None else [value]
 
     def find_one(self, query: dict, _projection: dict | None = None) -> dict | None:
-        if self.document is None:
-            return None
-        if self.document.get("tokenHash") != query.get("tokenHash"):
-            return None
-        return self.document
+        return next((row for row in self.documents if _matches(row, query)), None)
+
+    def find(self, query: dict, _projection: dict | None = None):
+        return _Cursor(row for row in self.documents if _matches(row, query))
+
+    def insert_one(self, document: dict) -> None:
+        self.documents.append(document)
+
+    def update_one(self, query: dict, update: dict):
+        document = self.find_one(query)
+        if document is None:
+            return _UpdateResult(0, 0)
+        _apply_update(document, update)
+        return _UpdateResult(1, 1)
 
 
 class _Collection:
@@ -28,24 +45,6 @@ class _Collection:
         self.documents: list[dict] = []
 
     def find_one(self, query: dict, _projection: dict | None = None) -> dict | None:
-        if "tokenHash" in query:
-            return next(
-                (
-                    row
-                    for row in self.documents
-                    if all(row.get(key) == value for key, value in query.items())
-                ),
-                None,
-            )
-        if "_id" in query:
-            return next(
-                (
-                    row
-                    for row in self.documents
-                    if all(row.get(key) == value for key, value in query.items())
-                ),
-                None,
-            )
         if "username" in query:
             pattern = query["username"]["$regex"]
             return next(
@@ -56,20 +55,67 @@ class _Collection:
                 ),
                 None,
             )
-        return None
+        return next((row for row in self.documents if _matches(row, query)), None)
+
+    def count_documents(self, query: dict) -> int:
+        return sum(_matches(row, query) for row in self.documents)
 
     def insert_one(self, document: dict) -> None:
         self.documents.append(document)
 
-    def update_one(self, query: dict, update: dict, *, upsert: bool = False) -> None:
+    def update_one(self, query: dict, update: dict, *, upsert: bool = False):
         document = self.find_one(query)
         if document is None and upsert:
             document = {"_id": query["_id"]}
             self.documents.append(document)
         if document is not None:
-            document.update(update.get("$set", {}))
-            for key, amount in update.get("$inc", {}).items():
-                document[key] = int(document.get(key, 0)) + amount
+            _apply_update(document, update)
+            return _UpdateResult(1, 1)
+        return _UpdateResult(0, 0)
+
+    def update_many(self, query: dict, update: dict):
+        documents = [row for row in self.documents if _matches(row, query)]
+        for document in documents:
+            _apply_update(document, update)
+        return _UpdateResult(len(documents), len(documents))
+
+
+class _Cursor(list):
+    def sort(self, key: str, direction: int):
+        super().sort(
+            key=lambda row: (row.get(key) is not None, row.get(key) or ""),
+            reverse=direction < 0,
+        )
+        return self
+
+
+class _UpdateResult:
+    def __init__(self, matched_count: int, modified_count: int) -> None:
+        self.matched_count = matched_count
+        self.modified_count = modified_count
+
+
+def _matches(document: dict, query: dict) -> bool:
+    for key, value in query.items():
+        actual = document.get(key)
+        if isinstance(value, dict):
+            if "$ne" in value and actual == value["$ne"]:
+                return False
+            if "$gt" in value and not (actual is not None and actual > value["$gt"]):
+                return False
+        elif actual != value:
+            return False
+    return True
+
+
+def _apply_update(document: dict, update: dict) -> None:
+    document.update(update.get("$set", {}))
+    for key in update.get("$unset", {}):
+        document.pop(key, None)
+    for key, value in update.get("$push", {}).items():
+        document.setdefault(key, []).append(value)
+    for key, amount in update.get("$inc", {}).items():
+        document[key] = int(document.get(key, 0)) + amount
 
 
 class _Backend:
@@ -86,16 +132,40 @@ class _Backend:
         }
 
     def claim_activation(self, code: str, device: dict) -> dict | None:
-        if code != "ACTIVATION-CODE":
+        document = self.devices.find_one(
+            {"activationCodeHash": secret_digest(code.strip().upper())}
+        )
+        if document is None and code == "ACTIVATION-CODE":
+            document = {
+                "_id": "server-device-id",
+                "name": "Poste RH",
+                "deviceType": "ADMIN",
+                "status": "PENDING",
+            }
+            self.devices.insert_one(document)
+        if document is None:
             return None
-        self.devices.document = {
-            "_id": "server-device-id",
-            "name": "Poste RH",
-            "deviceType": "ADMIN",
-            "status": "APPROVED",
-            "tokenHash": device["tokenHash"],
-        }
-        return self.devices.document
+        from datetime import UTC, datetime
+
+        now = datetime.now(UTC)
+        document.update(
+            status="APPROVED",
+            tokenHash=device["tokenHash"],
+            activatedAt=now,
+            lastSeenAt=now,
+            hostname=device.get("hostname"),
+            appVersion=device.get("appVersion"),
+        )
+        document.setdefault("adminHistory", []).append(
+            {
+                "action": "ACTIVATED",
+                "occurred_at": now.isoformat(),
+                "actor_uuid": None,
+                "actor_username": None,
+                "actor_role": None,
+            }
+        )
+        return document
 
     def insert_many(self, _table: str, documents: list[dict]) -> int:
         return len(documents)
@@ -164,12 +234,141 @@ def test_device_status_requires_the_issued_bearer_token() -> None:
     assert response.json() == {"status": "APPROVED"}
 
 
-def test_admin_device_management_requires_the_separate_admin_token() -> None:
-    client = TestClient(create_app(backend=_Backend(), admin_token="admin-test-token"))
+def test_admin_device_management_requires_a_developer_session() -> None:
+    client = TestClient(create_app(backend=_Backend()))
 
-    response = client.get("/v1/admin/devices")
+    response = client.get(
+        "/v1/admin/devices",
+        headers={"Authorization": "Bearer admin-test-token"},
+    )
 
     assert response.status_code == 401
+
+
+def test_device_sync_payload_does_not_expose_admin_history_or_secrets() -> None:
+    result = _public_data(
+        "devices",
+        {
+            "_id": "device-1",
+            "status": "APPROVED",
+            "activationCodeHash": "activation-digest",
+            "tokenHash": "device-digest",
+            "adminHistory": [{"action": "REVOKED", "actor_username": "dev"}],
+        },
+    )
+
+    assert "activationCodeHash" not in result
+    assert "tokenHash" not in result
+    assert "adminHistory" not in result
+
+
+def test_admin_device_management_rejects_an_admin_user() -> None:
+    backend = _Backend()
+    client = TestClient(create_app(backend=backend))
+    device_headers = _activate(client)
+    user_token = _create_user_session(backend, client, device_headers, "ADMIN")
+
+    response = client.get(
+        "/v1/admin/devices",
+        headers={**device_headers, "X-CSCOM-User-Token": user_token},
+    )
+
+    assert response.status_code == 403
+
+
+def test_developer_can_manage_ten_devices_and_revoke_their_sessions() -> None:
+    backend = _Backend()
+    client = TestClient(create_app(backend=backend))
+    device_headers = _activate(client)
+    user_token = _create_user_session(backend, client, device_headers, "DEV")
+    headers = {**device_headers, "X-CSCOM-User-Token": user_token}
+    created = []
+
+    for index in range(10):
+        response = client.post(
+            "/v1/admin/devices",
+            headers=headers,
+            json={
+                "name": f"Poste de test {index}",
+                "device_type": "ADMIN" if index % 2 == 0 else "KIOSK",
+            },
+        )
+        assert response.status_code == 200
+        created.append(response.json())
+
+    listed = client.get("/v1/admin/devices", headers=headers)
+    assert listed.status_code == 200, listed.text
+    rows = listed.json()["devices"]
+    assert len(rows) == 11
+    assert sum(row["device_type"] == "ADMIN" for row in rows) == 6
+    assert sum(row["device_type"] == "KIOSK" for row in rows) == 5
+    assert "activationCodeHash" not in str(rows)
+    assert "tokenHash" not in str(rows)
+
+    target = created[0]
+    new_device = next(row for row in backend.devices.documents if row["_id"] == target["device_id"])
+    assert new_device["activationCodeHash"] == secret_digest(target["code"])
+    assert target["code"] not in str(new_device)
+
+    activation = client.post(
+        "/v1/devices/activate",
+        json={"code": target["code"], "device_uuid": target["device_id"]},
+    )
+    assert activation.status_code == 200
+    target_headers = {"Authorization": f"Bearer {activation.json()['token']}"}
+    target_user_token = _create_user_session(
+        backend, client, target_headers, "DEV"
+    )
+    target_headers["X-CSCOM-User-Token"] = target_user_token
+    assert [event["action"] for event in new_device["adminHistory"]] == [
+        "PROVISIONED",
+        "ACTIVATED",
+    ]
+    details = client.get(
+        f"/v1/admin/devices/{target['device_id']}",
+        headers=headers,
+    )
+    assert details.status_code == 200
+    assert details.json()["device"]["active_sessions"] == 1
+    assert len(details.json()["device"]["history"]) == 2
+
+    active_session = backend.user_sessions.documents[-1]
+    revoke = client.post(
+        f"/v1/admin/devices/{target['device_id']}/revoke",
+        headers=target_headers,
+    )
+    assert revoke.status_code == 200
+    assert revoke.json()["sessions_revoked"] == "1"
+    assert active_session["revokedAt"] is not None
+    assert new_device["status"] == "REVOKED"
+    assert client.get("/v1/device/status", headers=target_headers).json() == {
+        "status": "REVOKED"
+    }
+    assert client.get("/v1/admin/devices", headers=target_headers).status_code == 403
+
+    again = client.post(
+        f"/v1/admin/devices/{target['device_id']}/revoke",
+        headers=headers,
+    )
+    assert again.status_code == 200
+    assert len(new_device["adminHistory"]) == 3
+
+    replacement = client.post(
+        f"/v1/admin/devices/{target['device_id']}/reactivate",
+        headers=headers,
+    )
+    assert replacement.status_code == 200
+    assert new_device["status"] == "PENDING"
+    assert new_device["activationCodeHash"] == secret_digest(replacement.json()["code"])
+    assert (
+        client.get("/v1/device/status", headers=target_headers).status_code == 401
+    )
+    assert [event["action"] for event in new_device["adminHistory"]] == [
+        "PROVISIONED",
+        "ACTIVATED",
+        "REVOKED",
+        "ACTIVATION_REISSUED",
+    ]
 
 
 def test_invalid_api_password_is_rejected_and_counted() -> None:

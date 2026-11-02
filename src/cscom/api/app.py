@@ -95,11 +95,7 @@ _TABLE_PERMISSIONS: dict[str, tuple[str, ...]] = {
 }
 
 
-def create_app(
-    backend: MongoBackend | None = None,
-    *,
-    admin_token: str | None = None,
-) -> FastAPI:
+def create_app(backend: MongoBackend | None = None) -> FastAPI:
     app = FastAPI(
         title="CSCOM Socoura Central API",
         version="1.0.0",
@@ -108,7 +104,6 @@ def create_app(
         openapi_url=None,
     )
     app.state.backend = backend
-    app.state.admin_token = admin_token
 
     def central(request: Request) -> MongoBackend:
         current = request.app.state.backend
@@ -150,6 +145,20 @@ def create_app(
             raise HTTPException(status_code=401, detail="Jeton du poste invalide.")
         if device.get("status") != "APPROVED":
             raise HTTPException(status_code=403, detail="Ce poste n'est plus approuvé.")
+        now = datetime.now(UTC)
+        last_seen = _parse_datetime(device.get("lastSeenAt"))
+        if last_seen is None or now - last_seen >= timedelta(minutes=1):
+            try:
+                updated = backend._db["devices"].update_one(
+                    {"_id": device["_id"], "status": "APPROVED"},
+                    {"$set": {"lastSeenAt": now}},
+                )
+            except Exception as error:
+                raise HTTPException(
+                    status_code=503, detail="Activité du poste indisponible."
+                ) from error
+            if not updated.matched_count:
+                raise HTTPException(status_code=403, detail="Ce poste n'est plus approuvé.")
         return backend, device
 
     def authenticated_user(
@@ -218,20 +227,17 @@ def create_app(
                 ) from error
         return backend, user, role
 
-    def administrator(
-        request: Request,
-        authorization: str | None = Header(default=None),
-    ) -> MongoBackend:
-        configured = (
-            request.app.state.admin_token
-            or os.environ.get("CSCOM_API_ADMIN_TOKEN", "")
-        )
-        supplied = _bearer(authorization)
-        if not configured or supplied is None or not secrets.compare_digest(
-            supplied, configured
-        ):
-            raise HTTPException(status_code=401, detail="Authentification administrateur requise.")
-        return central(request)
+    def developer_session(
+        auth: tuple[MongoBackend, dict[str, Any]] = Depends(device_token),
+        user_token: str | None = Header(default=None, alias="X-CSCOM-User-Token"),
+    ) -> tuple[MongoBackend, dict[str, Any], Role]:
+        backend, user, role = authenticated_user(auth, user_token)
+        if not has_permission(role, "settings.critical"):
+            raise HTTPException(
+                status_code=403,
+                detail="La gestion des postes est réservée au compte développeur.",
+            )
+        return backend, user, role
 
     @app.get("/v1/health")
     def health(backend: MongoBackend = Depends(central)) -> dict[str, str]:  # noqa: B008
@@ -543,11 +549,18 @@ def create_app(
 
     @app.get("/v1/admin/devices")
     def list_devices(
-        backend: MongoBackend = Depends(administrator),  # noqa: B008
+        access: tuple[MongoBackend, dict[str, Any], Role] = Depends(developer_session),
     ) -> dict[str, list[dict]]:
+        backend, _, _ = access
         try:
             documents = backend._db["devices"].find(
-                {}, {"activationCode": 0, "activationCodeHash": 0, "tokenHash": 0}
+                {},
+                {
+                    "activationCode": 0,
+                    "activationCodeHash": 0,
+                    "tokenHash": 0,
+                    "adminHistory": 0,
+                },
             ).sort("createdAt", 1)
             rows = [
                 {
@@ -558,6 +571,17 @@ def create_app(
                     "hostname": row.get("hostname"),
                     "created_at": _wire(row.get("createdAt")),
                     "activated_at": _wire(row.get("activatedAt")),
+                    "last_seen_at": _wire(
+                        row.get("lastSeenAt", row.get("last_seen_at"))
+                    ),
+                    "app_version": row.get("appVersion", row.get("app_version")),
+                    "active_sessions": backend._db["api_user_sessions"].count_documents(
+                        {
+                            "deviceId": str(row["_id"]),
+                            "revokedAt": None,
+                            "expiresAt": {"$gt": datetime.now(UTC)},
+                        }
+                    ),
                 }
                 for row in documents
             ]
@@ -565,11 +589,62 @@ def create_app(
             raise HTTPException(status_code=503, detail="Liste des postes indisponible.") from error
         return {"devices": rows}
 
+    @app.get("/v1/admin/devices/{device_id}")
+    def device_details(
+        device_id: str,
+        access: tuple[MongoBackend, dict[str, Any], Role] = Depends(developer_session),
+    ) -> dict[str, Any]:
+        backend, _, _ = access
+        try:
+            device = backend._db["devices"].find_one(
+                {"_id": device_id},
+                {
+                    "activationCode": 0,
+                    "activationCodeHash": 0,
+                    "tokenHash": 0,
+                },
+            )
+        except Exception as error:
+            raise HTTPException(status_code=503, detail="Fiche du poste indisponible.") from error
+        if device is None:
+            raise HTTPException(status_code=404, detail="Poste introuvable.")
+        try:
+            active_sessions = backend._db["api_user_sessions"].count_documents(
+                {
+                    "deviceId": str(device["_id"]),
+                    "revokedAt": None,
+                    "expiresAt": {"$gt": datetime.now(UTC)},
+                }
+            )
+        except Exception as error:
+            raise HTTPException(
+                status_code=503, detail="Sessions du poste indisponibles."
+            ) from error
+        history = device.get("adminHistory") or []
+        return {
+            "device": {
+                "device_id": str(device["_id"]),
+                "name": device.get("name", ""),
+                "device_type": device.get("deviceType", device.get("device_type", "")),
+                "status": device.get("status", "UNKNOWN"),
+                "hostname": device.get("hostname"),
+                "created_at": _wire(device.get("createdAt")),
+                "activated_at": _wire(device.get("activatedAt")),
+                "last_seen_at": _wire(
+                    device.get("lastSeenAt", device.get("last_seen_at"))
+                ),
+                "app_version": device.get("appVersion", device.get("app_version")),
+                "active_sessions": active_sessions,
+                "history": _wire(history),
+            }
+        }
+
     @app.post("/v1/admin/devices")
     def provision_device(
         data: ProvisionRequest,
-        backend: MongoBackend = Depends(administrator),  # noqa: B008
+        access: tuple[MongoBackend, dict[str, Any], Role] = Depends(developer_session),
     ) -> dict[str, str]:
+        backend, actor, role = access
         name = data.name.strip()
         device_type = data.device_type.strip().upper()
         if not name or device_type not in {"ADMIN", "KIOSK"}:
@@ -577,6 +652,7 @@ def create_app(
         code = activation_code()
         now = datetime.now(UTC)
         device_id = str(uuid4())
+        event = _device_admin_event("PROVISIONED", actor, role, now)
         document = {
             "_id": device_id,
             "name": name,
@@ -592,6 +668,7 @@ def create_app(
             "rev": 1,
             "origin_device": "provisioning",
             "deleted_at": None,
+            "adminHistory": [event],
         }
         try:
             backend._db["devices"].insert_one(document)
@@ -602,27 +679,58 @@ def create_app(
     @app.post("/v1/admin/devices/{device_id}/revoke")
     def revoke_device(
         device_id: str,
-        backend: MongoBackend = Depends(administrator),  # noqa: B008
+        access: tuple[MongoBackend, dict[str, Any], Role] = Depends(developer_session),
     ) -> dict[str, str]:
+        backend, actor, role = access
+        now = datetime.now(UTC)
         try:
             result = backend._db["devices"].update_one(
-                {"_id": device_id},
+                {"_id": device_id, "status": {"$ne": "REVOKED"}},
                 {
-                    "$set": {"status": "REVOKED", "serverUpdatedAt": datetime.now(UTC)},
+                    "$set": {"status": "REVOKED", "serverUpdatedAt": now},
                     "$unset": {"activationCode": "", "activationCodeHash": ""},
+                    "$push": {
+                        "adminHistory": _device_admin_event(
+                            "REVOKED", actor, role, now
+                        )
+                    },
                 },
             )
         except Exception as error:
             raise HTTPException(status_code=503, detail="Révocation impossible.") from error
         if not result.matched_count:
-            raise HTTPException(status_code=404, detail="Poste introuvable.")
-        return {"status": "REVOKED"}
+            try:
+                exists = backend._db["devices"].find_one({"_id": device_id})
+            except Exception as error:
+                raise HTTPException(
+                    status_code=503, detail="État du poste indisponible."
+                ) from error
+            if exists is None:
+                raise HTTPException(status_code=404, detail="Poste introuvable.")
+        try:
+            sessions = backend._db["api_user_sessions"].update_many(
+                {"deviceId": device_id, "revokedAt": None},
+                {"$set": {"revokedAt": now}},
+            )
+        except Exception as error:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Le poste est révoqué et bloqué côté API, mais ses sessions "
+                    "n'ont pas pu être nettoyées. Réessayez l'opération."
+                ),
+            ) from error
+        return {
+            "status": "REVOKED",
+            "sessions_revoked": str(sessions.modified_count),
+        }
 
     @app.post("/v1/admin/devices/{device_id}/reactivate")
     def reactivate_device(
         device_id: str,
-        backend: MongoBackend = Depends(administrator),  # noqa: B008
+        access: tuple[MongoBackend, dict[str, Any], Role] = Depends(developer_session),
     ) -> dict[str, str]:
+        backend, actor, role = access
         try:
             current = backend._db["devices"].find_one({"_id": device_id}, {"status": 1})
         except Exception as error:
@@ -636,6 +744,7 @@ def create_app(
             )
 
         code = activation_code()
+        now = datetime.now(UTC)
         try:
             result = backend._db["devices"].update_one(
                 {"_id": device_id, "status": current["status"]},
@@ -643,9 +752,14 @@ def create_app(
                     "$set": {
                         "status": "PENDING",
                         "activationCodeHash": secret_digest(code),
-                        "serverUpdatedAt": datetime.now(UTC),
+                        "serverUpdatedAt": now,
                     },
                     "$unset": {"activationCode": "", "tokenHash": ""},
+                    "$push": {
+                        "adminHistory": _device_admin_event(
+                            "ACTIVATION_REISSUED", actor, role, now
+                        )
+                    },
                 },
             )
         except Exception as error:
@@ -664,6 +778,21 @@ def _bearer(value: str | None) -> str | None:
     if not separator or scheme.lower() != "bearer" or not credentials.strip():
         return None
     return credentials.strip()
+
+
+def _device_admin_event(
+    action: str,
+    actor: dict[str, Any],
+    role: Role,
+    occurred_at: datetime,
+) -> dict[str, str]:
+    return {
+        "action": action,
+        "occurred_at": occurred_at.isoformat(),
+        "actor_uuid": str(actor["_id"]),
+        "actor_username": str(actor.get("username", "")),
+        "actor_role": role.value,
+    }
 
 
 def _parse_datetime(value: Any) -> datetime | None:
@@ -751,7 +880,7 @@ def _public_data(table: str, data: dict[str, Any]) -> dict[str, Any]:
         result.setdefault("activated_at", _wire(result.get("activatedAt")))
         result.setdefault("last_seen_at", None)
         result.setdefault("last_sync_at", None)
-        for key in ("activationCode", "activationCodeHash", "tokenHash"):
+        for key in ("activationCode", "activationCodeHash", "tokenHash", "adminHistory"):
             result.pop(key, None)
     return _wire(result)
 

@@ -42,6 +42,7 @@ from cscom.ui.widgets.common import (
     Card,
     EmptyState,
     KpiCard,
+    ResponsiveCardGrid,
     SearchField,
     StatusPill,
     ghost_button,
@@ -84,7 +85,7 @@ class AttendanceView(QWidget):
         layout.setSpacing(16)
 
         layout.addLayout(self._build_header())
-        layout.addLayout(self._build_kpis())
+        layout.addWidget(self._build_kpis())
         layout.addWidget(self._build_toolbar())
         layout.addWidget(self._build_table(), 1)
         layout.addWidget(self._build_hint())
@@ -109,44 +110,46 @@ class AttendanceView(QWidget):
             row.addWidget(primary_button("Ajouter un pointage oublié", self._add_missing))
         return row
 
-    def _build_kpis(self) -> QHBoxLayout:
-        row = QHBoxLayout()
-        row.setSpacing(14)
+    def _build_kpis(self) -> ResponsiveCardGrid:
         self.kpi_present = KpiCard("Présents", "—")
         self.kpi_late = KpiCard("En retard", "—")
         self.kpi_absent = KpiCard("Absents", "—")
         self.kpi_incomplete = KpiCard("Pointages incomplets", "—")
-        for card in (self.kpi_present, self.kpi_late, self.kpi_absent, self.kpi_incomplete):
-            row.addWidget(card)
-        return row
+        return ResponsiveCardGrid(
+            (self.kpi_present, self.kpi_late, self.kpi_absent, self.kpi_incomplete)
+        )
 
     def _build_toolbar(self) -> QWidget:
         card = Card(padding=14)
-        row = QHBoxLayout()
-        row.setSpacing(10)
-
-        row.addWidget(ghost_button("◀", lambda: self._shift_day(-1)))
+        controls = QVBoxLayout()
+        controls.setSpacing(10)
+        date_row = QHBoxLayout()
+        date_row.setSpacing(8)
+        date_row.addWidget(ghost_button("◀", lambda: self._shift_day(-1)))
         self.date_picker = QDateEdit(QDate.currentDate())
         self.date_picker.setCalendarPopup(True)
-        self.date_picker.setDisplayFormat("dddd d MMMM yyyy")
-        self.date_picker.setMinimumWidth(210)
+        self.date_picker.setDisplayFormat("dd/MM/yyyy")
+        self.date_picker.setMinimumWidth(125)
         self.date_picker.dateChanged.connect(lambda _: self.refresh())
-        row.addWidget(self.date_picker)
-        row.addWidget(ghost_button("▶", lambda: self._shift_day(1)))
-        row.addWidget(ghost_button("Aujourd'hui", self._go_today))
+        date_row.addWidget(self.date_picker)
+        date_row.addWidget(ghost_button("▶", lambda: self._shift_day(1)))
+        date_row.addWidget(ghost_button("Aujourd'hui", self._go_today))
+        date_row.addStretch()
+        controls.addLayout(date_row)
 
-        row.addSpacing(16)
+        row = QHBoxLayout()
+        row.setSpacing(8)
         self.search = SearchField("Rechercher un agent…")
         self.search.searchTriggered.connect(lambda _: self._apply_filters())
-        row.addWidget(self.search)
+        row.addWidget(self.search, 1)
 
         self.service_filter = QComboBox()
-        self.service_filter.setMinimumWidth(180)
+        self.service_filter.setMinimumWidth(145)
         self.service_filter.currentIndexChanged.connect(self.refresh)
         row.addWidget(self.service_filter)
 
         self.status_filter = QComboBox()
-        self.status_filter.setMinimumWidth(180)
+        self.status_filter.setMinimumWidth(145)
         self.status_filter.addItem("Toutes les situations", None)
         self.status_filter.addItem("Seulement les anomalies", "ANOMALIES")
         for status in DayStatus:
@@ -154,8 +157,8 @@ class AttendanceView(QWidget):
         self.status_filter.currentIndexChanged.connect(self._apply_filters)
         row.addWidget(self.status_filter)
 
-        row.addStretch()
-        card.body().addLayout(row)
+        controls.addLayout(row)
+        card.body().addLayout(controls)
         return card
 
     def _build_table(self) -> QWidget:

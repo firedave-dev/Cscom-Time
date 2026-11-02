@@ -35,6 +35,7 @@ from cscom.core.enums import SyncStatus
 from cscom.data.database import connection, transaction
 from cscom.services.auth_service import AuthService
 from cscom.services.context import AppContext
+from cscom.ui.formatting import format_display_datetime
 from cscom.ui.views.admin.admin_view import AdminView
 from cscom.ui.views.alerts.alerts_view import AlertsView
 from cscom.ui.views.attendance.attendance_view import AttendanceView
@@ -128,6 +129,9 @@ class MainWindow(QMainWindow):
             sidebar.setFixedWidth(
                 SIDEBAR_NARROW if self.width() < NARROW_WINDOW else SIDEBAR_WIDE
             )
+            self._brand_subtitle.setVisible(self.width() >= NARROW_WINDOW)
+            if hasattr(self, "clock_label"):
+                self._update_clock()
 
     def _size_to_screen(self) -> None:
         """Ouvre la fenêtre à une taille qui tient sur l'écran réel.
@@ -170,12 +174,19 @@ class MainWindow(QMainWindow):
         names = QVBoxLayout()
         names.setSpacing(0)
         title = QLabel("CSCOM Socoura")
+        title.setMinimumWidth(0)
+        title.setWordWrap(True)
         title.setObjectName("BrandName")
+        title.setToolTip("CSCOM Socoura")
         subtitle = QLabel("Gestion du personnel")
+        subtitle.setMinimumWidth(0)
+        subtitle.setWordWrap(True)
         subtitle.setObjectName("BrandSub")
+        subtitle.setToolTip("Gestion du personnel")
+        self._brand_subtitle = subtitle
         names.addWidget(title)
         names.addWidget(subtitle)
-        brand.addLayout(names)
+        brand.addLayout(names, 1)
         brand.addStretch()
         layout.addLayout(brand)
         layout.addSpacing(18)
@@ -183,6 +194,10 @@ class MainWindow(QMainWindow):
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
         self.nav_buttons: dict[str, QPushButton] = {}
+        nav_content = QWidget()
+        nav_layout = QVBoxLayout(nav_content)
+        nav_layout.setContentsMargins(0, 0, 0, 0)
+        nav_layout.setSpacing(6)
 
         for entry in _NAV:
             if entry.permission and not self.ctx.can(entry.permission):
@@ -191,12 +206,25 @@ class MainWindow(QMainWindow):
             button.setObjectName("NavItem")
             button.setCheckable(True)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setToolTip(entry.label)
             button.clicked.connect(lambda _, key=entry.key: self.show_page(key))
             self.nav_group.addButton(button)
             self.nav_buttons[entry.key] = button
-            layout.addWidget(button)
+            nav_layout.addWidget(button)
 
-        layout.addStretch()
+        nav_layout.addStretch()
+        self.nav_scroll = QScrollArea()
+        self.nav_scroll.setObjectName("SidebarNavigation")
+        self.nav_scroll.setWidget(nav_content)
+        self.nav_scroll.setWidgetResizable(True)
+        self.nav_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.nav_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.nav_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        layout.addWidget(self.nav_scroll, 1)
         layout.addWidget(self._build_user_footer())
         return sidebar
 
@@ -214,21 +242,27 @@ class MainWindow(QMainWindow):
         names = QVBoxLayout()
         names.setSpacing(0)
         name = QLabel(user.full_name if user else "—")
+        name.setMinimumWidth(0)
+        name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        name.setWordWrap(True)
+        name.setToolTip(user.full_name if user else "")
         name.setStyleSheet(
             "color: #FFFFFF; font-weight: 600; font-size: 13px; background: transparent;"
         )
         role = QLabel(user.role.label if user else "")
+        role.setMinimumWidth(0)
+        role.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        role.setWordWrap(True)
         role.setStyleSheet(
             "color: rgba(255,255,255,0.6); font-size: 11px; background: transparent;"
         )
         names.addWidget(name)
         names.addWidget(role)
-        layout.addLayout(names)
-        layout.addStretch()
+        layout.addLayout(names, 1)
 
         menu_button = QPushButton("⋮")
         menu_button.setObjectName("IconButton")
-        menu_button.setFixedSize(28, 28)
+        menu_button.setMinimumSize(28, 28)
         menu_button.setCursor(Qt.CursorShape.PointingHandCursor)
         menu_button.setStyleSheet("color: rgba(255,255,255,0.75); font-size: 17px;")
         menu_button.clicked.connect(lambda: self._show_user_menu(menu_button))
@@ -249,7 +283,7 @@ class MainWindow(QMainWindow):
     def _build_topbar(self) -> QWidget:
         bar = QFrame()
         bar.setObjectName("TopBar")
-        bar.setFixedHeight(58)
+        bar.setMinimumHeight(58)
 
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(24, 0, 20, 0)
@@ -262,6 +296,10 @@ class MainWindow(QMainWindow):
 
         self.clock_label = QLabel()
         self.clock_label.setObjectName("Muted")
+        self.clock_label.setMinimumWidth(0)
+        self.clock_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
         layout.addWidget(self.clock_label)
 
         layout.addWidget(_vertical_separator())
@@ -272,14 +310,20 @@ class MainWindow(QMainWindow):
         return bar
 
     def _start_clock(self) -> None:
-        def tick() -> None:
-            now = local_now()
-            self.clock_label.setText(now.strftime("%A %d %B %Y — %H:%M").capitalize())
-
-        tick()
+        self._update_clock()
         self._clock_timer = QTimer(self)
-        self._clock_timer.timeout.connect(tick)
+        self._clock_timer.timeout.connect(self._update_clock)
         self._clock_timer.start(30_000)
+
+    def _update_clock(self) -> None:
+        now = local_now()
+        text = format_display_datetime(
+            now,
+            weekday=self.width() >= NARROW_WINDOW,
+            separator=" — " if self.width() >= NARROW_WINDOW else " ",
+        )
+        self.clock_label.setText(text)
+        self.clock_label.setToolTip(format_display_datetime(now, weekday=True))
 
     def _start_sync(self) -> None:
         """Démarre le fil de synchronisation et lui confie l'indicateur."""
@@ -447,5 +491,5 @@ def _vertical_separator() -> QFrame:
     line = QFrame()
     line.setFrameShape(QFrame.Shape.VLine)
     line.setFixedWidth(1)
-    line.setStyleSheet("background: #E3E8EF; border: none;")
+    line.setObjectName("VerticalSeparator")
     return line

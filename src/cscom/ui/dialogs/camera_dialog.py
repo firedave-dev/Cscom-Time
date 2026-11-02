@@ -17,6 +17,7 @@ import numpy as np
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (
+    QBoxLayout,
     QDialog,
     QHBoxLayout,
     QLabel,
@@ -59,7 +60,7 @@ class CameraDialog(QDialog):
         self._probe: _ProbeWorker | None = None
 
         self.setWindowTitle("Choisir la caméra du poste")
-        self.setMinimumSize(640, 440)
+        self.setMinimumSize(520, 400)
         self.setObjectName("Root")
 
         layout = QVBoxLayout(self)
@@ -78,13 +79,14 @@ class CameraDialog(QDialog):
         subtitle.setWordWrap(True)
         layout.addWidget(subtitle)
 
-        body = QHBoxLayout()
+        body = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._body_layout = body
         body.setSpacing(18)
 
         left = Card()
         left.add_title("Caméras détectées")
         self.list = QListWidget()
-        self.list.setMinimumWidth(180)
+        self.list.setMinimumWidth(140)
         self.list.currentRowChanged.connect(self._on_selection)
         left.body().addWidget(self.list)
 
@@ -103,7 +105,7 @@ class CameraDialog(QDialog):
         self.preview = QLabel()
         self.preview.setObjectName("KioskPreview")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview.setMinimumSize(280, 200)
+        self.preview.setMinimumSize(220, 160)
         self.preview.setText("Aucune caméra sélectionnée")
         right.body().addWidget(self.preview)
         body.addWidget(right, 3)
@@ -121,6 +123,17 @@ class CameraDialog(QDialog):
         layout.addLayout(buttons)
 
         self._show_current()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        compact = self.width() < 850
+        self._body_layout.setDirection(
+            QBoxLayout.Direction.TopToBottom
+            if compact
+            else QBoxLayout.Direction.LeftToRight
+        )
+        preview_width, preview_height = (180, 130) if compact else (220, 160)
+        self.preview.setMinimumSize(preview_width, preview_height)
 
     # --- État courant --------------------------------------------------------
 

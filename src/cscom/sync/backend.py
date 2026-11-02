@@ -182,10 +182,12 @@ class MongoBackend(SyncBackend):
         if expected_id:
             query["_id"] = expected_id
 
+        now = datetime.now(UTC)
         updates = {
             "status": "APPROVED",
             "tokenHash": device["tokenHash"],
-            "activatedAt": datetime.now(UTC),
+            "activatedAt": now,
+            "lastSeenAt": now,
             "hostname": device.get("hostname"),
             "appVersion": device.get("appVersion"),
         }
@@ -193,6 +195,15 @@ class MongoBackend(SyncBackend):
             query,
             {
                 "$set": updates,
+                "$push": {
+                    "adminHistory": {
+                        "action": "ACTIVATED",
+                        "occurred_at": now.isoformat(),
+                        "actor_uuid": None,
+                        "actor_username": None,
+                        "actor_role": None,
+                    }
+                },
                 "$unset": {"activationCode": "", "activationCodeHash": ""},
             },
             return_document=ReturnDocument.AFTER,

@@ -50,11 +50,13 @@ from cscom.data.database import connection, transaction
 from cscom.services.audio_feedback import AudioFeedback
 from cscom.services.context import AppContext
 from cscom.services.device_settings import (
-    audio_settings,
+    audio_preferences,
     face_threshold,
     resolve_camera_index,
 )
 from cscom.services.punch_service import BadgeResolution, PunchService
+from cscom.ui.formatting import format_display_datetime
+from cscom.ui.theme import active_palette
 from cscom.ui.views.kiosk.incident_dialog import IncidentDialog
 
 # Durées d'affichage, en millisecondes.
@@ -150,8 +152,15 @@ class PunchView(QWidget):
             self._threshold = face_threshold(
                 conn, self._engine.default_threshold if self._engine else 0.60
             )
-            audio_enabled, audio_volume = audio_settings(conn)
-        self.audio = AudioFeedback(enabled=audio_enabled, volume=audio_volume)
+            audio_enabled, audio_volume, audio_discreet, audio_voice = audio_preferences(
+                conn
+            )
+        self.audio = AudioFeedback(
+            enabled=audio_enabled,
+            volume=audio_volume,
+            discreet=audio_discreet,
+            voice_id=audio_voice,
+        )
 
         self._set_state(State.STARTING)
         self.camera.start()
@@ -159,6 +168,8 @@ class PunchView(QWidget):
     def stop(self) -> None:
         self.camera.stop()
         self._clock_timer.stop()
+        if self.audio is not None:
+            self.audio.close()
 
     # --- Construction --------------------------------------------------------
 
@@ -170,13 +181,14 @@ class PunchView(QWidget):
         root.addWidget(self._build_header())
 
         body = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._body_layout = body
         body.setContentsMargins(24, 16, 24, 16)
         body.setSpacing(20)
 
         self.preview = QLabel()
         self.preview.setObjectName("KioskPreview")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview.setMinimumSize(300, 220)
+        self.preview.setMinimumSize(220, 180)
         body.addWidget(self.preview, 3)
 
         panel = self._build_panel()
@@ -193,6 +205,8 @@ class PunchView(QWidget):
         self.panel_scroll.setVerticalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAsNeeded
         )
+        self.panel_scroll.setMinimumWidth(0)
+        self.panel_scroll.setMinimumHeight(0)
         body.addWidget(self.panel_scroll, 2)
         root.addLayout(body, 1)
         root.addWidget(self._build_footer())
@@ -205,12 +219,13 @@ class PunchView(QWidget):
         layout.setContentsMargins(36, 0, 36, 0)
 
         title = QLabel("CSCOM de Socoura — Pointage")
-        title.setStyleSheet("color: white; font-size: 21px; font-weight: 700;")
+        title.setObjectName("KioskTitle")
         layout.addWidget(title)
         layout.addStretch()
 
         self.clock = QLabel()
-        self.clock.setStyleSheet("color: rgba(255,255,255,0.92); font-size: 24px;")
+        self.clock.setObjectName("KioskClock")
+        self.clock.setMinimumWidth(0)
         layout.addWidget(self.clock)
         return bar
 
@@ -223,37 +238,34 @@ class PunchView(QWidget):
         layout.addStretch()
 
         self.icon = QLabel()
+        self.icon.setObjectName("KioskIcon")
         self.icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.icon.setStyleSheet("font-size: 92px;")
         layout.addWidget(self.icon)
 
         self.headline = QLabel()
+        self.headline.setObjectName("KioskHeadline")
         self.headline.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.headline.setWordWrap(True)
-        self.headline.setStyleSheet("font-size: 30px; font-weight: 800; color: #0F172A;")
         layout.addWidget(self.headline)
 
         self.subline = QLabel()
+        self.subline.setObjectName("KioskSubline")
         self.subline.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.subline.setWordWrap(True)
-        self.subline.setStyleSheet("font-size: 20px; color: #475569;")
         layout.addWidget(self.subline)
 
         self.extra = QLabel()
+        self.extra.setObjectName("KioskExtra")
         self.extra.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.extra.setWordWrap(True)
-        self.extra.setStyleSheet("font-size: 17px; color: #64748B;")
         layout.addWidget(self.extra)
 
         self.confirm_bar = QProgressBar()
         self.confirm_bar.setRange(0, 100)
         self.confirm_bar.setTextVisible(False)
+        self.confirm_bar.setObjectName("KioskConfirmBar")
         self.confirm_bar.setFixedHeight(8)
         self.confirm_bar.setVisible(False)
-        self.confirm_bar.setStyleSheet(
-            "QProgressBar { background: #E8F6EE; border: none; border-radius: 4px; }"
-            "QProgressBar::chunk { background: #16A34A; border-radius: 4px; }"
-        )
         layout.addWidget(self.confirm_bar)
 
         self.action_container = QWidget()
@@ -274,7 +286,7 @@ class PunchView(QWidget):
         layout.setContentsMargins(36, 0, 36, 0)
 
         self.hint = QLabel("Le pointage est enregistré automatiquement.")
-        self.hint.setStyleSheet("color: #64748B; font-size: 15px;")
+        self.hint.setObjectName("KioskHint")
         layout.addWidget(self.hint)
         layout.addStretch()
 
@@ -285,6 +297,18 @@ class PunchView(QWidget):
         report.clicked.connect(self._report_incident)
         layout.addWidget(report)
         return bar
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        compact = self.width() < 860 or self.height() < 500
+        self._body_layout.setDirection(
+            QBoxLayout.Direction.TopToBottom
+            if compact
+            else QBoxLayout.Direction.LeftToRight
+        )
+        preview_width, preview_height = (200, 120) if compact else (220, 180)
+        self.preview.setMinimumSize(preview_width, preview_height)
+        self.panel_scroll.setMinimumHeight(150 if compact else 0)
 
     # --- États ---------------------------------------------------------------
 
@@ -308,8 +332,16 @@ class PunchView(QWidget):
         self.action_container.setVisible(False)
         self.icon.setText(icon)
         self.headline.setText(headline)
+        colors = active_palette()
+        semantic_colors = {
+            "#0B6FB8": colors.primary,
+            "#DC2626": colors.danger,
+            "#16A34A": colors.success,
+            "#F59E0B": colors.warning,
+        }
         self.headline.setStyleSheet(
-            f"font-size: 30px; font-weight: 800; color: {colour};"
+            f"font-size: 30px; font-weight: 800; "
+            f"color: {semantic_colors.get(colour, colour)};"
         )
         self.subline.setText(subline)
         self.extra.setText(extra)
@@ -589,7 +621,12 @@ class PunchView(QWidget):
             colour,
         )
         if self.audio is not None:
-            self.audio.operation_succeeded(event_type)
+            self.audio.operation_succeeded(
+                event_type,
+                employee_name=outcome.employee_name,
+                late_minutes=outcome.late_minutes,
+                anomaly=outcome.anomaly,
+            )
         self._result_timer.start(RESULT_DURATION)
 
     def _show_movement_choices(self, outcome) -> None:
@@ -683,7 +720,11 @@ class PunchView(QWidget):
 
     def _tick_clock(self) -> None:
         now = local_now()
-        self.clock.setText(now.strftime("%A %d %B — %H:%M:%S").capitalize())
+        text = format_display_datetime(
+            now, weekday=True, year=False, seconds=True
+        )
+        self.clock.setText(text)
+        self.clock.setToolTip(text)
 
     def sizeHint(self):
         from PyQt6.QtCore import QSize

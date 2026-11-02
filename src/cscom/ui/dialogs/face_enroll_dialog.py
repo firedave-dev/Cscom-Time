@@ -16,6 +16,7 @@ import numpy as np
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (
+    QBoxLayout,
     QDialog,
     QHBoxLayout,
     QLabel,
@@ -63,7 +64,7 @@ class FaceEnrollDialog(QDialog):
         self._busy = False
 
         self.setWindowTitle("Enregistrer le visage")
-        self.setMinimumSize(640, 460)
+        self.setMinimumSize(500, 380)
         self.setObjectName("Root")
         self._build()
 
@@ -92,13 +93,14 @@ class FaceEnrollDialog(QDialog):
         subtitle.setWordWrap(True)
         layout.addWidget(subtitle)
 
-        body = QHBoxLayout()
+        body = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._body_layout = body
         body.setSpacing(20)
 
         self.preview = QLabel()
         self.preview.setObjectName("KioskPreview")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview.setMinimumSize(300, 220)
+        self.preview.setMinimumSize(220, 160)
         body.addWidget(self.preview, 3)
 
         side = Card()
@@ -106,7 +108,7 @@ class FaceEnrollDialog(QDialog):
 
         self.status = QLabel("Démarrage de la caméra…")
         self.status.setWordWrap(True)
-        self.status.setStyleSheet("font-size: 17px; font-weight: 600; color: #0B6FB8;")
+        self.status.setObjectName("FaceEnrollStatus")
         side_body.addWidget(self.status)
 
         self.advice = QLabel()
@@ -148,6 +150,17 @@ class FaceEnrollDialog(QDialog):
         self.save_button.setEnabled(False)
         buttons.addWidget(self.save_button)
         layout.addLayout(buttons)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        compact = self.width() < 850
+        self._body_layout.setDirection(
+            QBoxLayout.Direction.TopToBottom
+            if compact
+            else QBoxLayout.Direction.LeftToRight
+        )
+        preview_width, preview_height = (200, 130) if compact else (220, 160)
+        self.preview.setMinimumSize(preview_width, preview_height)
 
     # --- Caméra --------------------------------------------------------------
 

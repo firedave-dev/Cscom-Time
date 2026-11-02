@@ -39,6 +39,7 @@ from cscom.ui.widgets.common import (
     Card,
     EmptyState,
     KpiCard,
+    ResponsiveCardGrid,
     StatusPill,
     ghost_button,
     notify,
@@ -71,7 +72,7 @@ class LeavesView(QWidget):
         layout.setSpacing(16)
 
         layout.addLayout(self._build_header())
-        layout.addLayout(self._build_kpis())
+        layout.addWidget(self._build_kpis())
 
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_pending_tab(), "À valider")
@@ -98,16 +99,14 @@ class LeavesView(QWidget):
             row.addWidget(primary_button("＋  Nouvelle demande", self._new_request))
         return row
 
-    def _build_kpis(self) -> QHBoxLayout:
-        row = QHBoxLayout()
-        row.setSpacing(14)
+    def _build_kpis(self) -> ResponsiveCardGrid:
         self.kpi_pending = KpiCard("En attente de validation", "—")
         self.kpi_current = KpiCard("En congé aujourd'hui", "—")
         self.kpi_soon = KpiCard("Départs sous 7 jours", "—")
         self.kpi_low = KpiCard("Soldes bientôt épuisés", "—")
-        for card in (self.kpi_pending, self.kpi_current, self.kpi_soon, self.kpi_low):
-            row.addWidget(card)
-        return row
+        return ResponsiveCardGrid(
+            (self.kpi_pending, self.kpi_current, self.kpi_soon, self.kpi_low)
+        )
 
     def _build_pending_tab(self) -> QWidget:
         page = QWidget()

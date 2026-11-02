@@ -6,7 +6,9 @@
 > (connexion MongoDB directe depuis les postes) est obsolète. Le client CSCOM Time
 > synchronise désormais toutes les données par l'API FastAPI (`cscom.api`) et
 > n'utilise plus l'URI MongoDB. Configurez `CSCOM_MONGO_URI` uniquement sur le
-> serveur API, et `CSCOM_API_ADMIN_TOKEN` pour ses routes d'administration.
+> serveur API. La gestion des postes est protégée par la session d'un compte
+> développeur sur un poste approuvé ; aucun secret administrateur global n'est
+> remis aux clients.
 > Publiez le service uniquement derrière HTTPS ; Uvicorn écoute sur `127.0.0.1`
 > par défaut (`python -m cscom.api`). Les dépendances serveur se trouvent dans
 > `requirements-api.txt`.
@@ -27,7 +29,9 @@
 > requièrent aussi `attendance.correct`. Les sessions ne stockent que le
 > condensat du jeton et deviennent invalides si le mot de passe change, si le
 > compte est désactivé, si elles expirent ou si elles sont explicitement
-> révoquées. Le jeton d'administration de l'API reste distinct du jeton de poste.
+> révoquées. La révocation d'un poste invalide aussi ses sessions actives ;
+> l'historique de gestion reste réservé aux routes développeur et n'est pas
+> propagé dans les données de synchronisation.
 >
 > Sans session utilisateur valide, les écritures restent dans l'outbox locale :
 > l'application conserve son fonctionnement hors ligne et peut continuer à tirer
