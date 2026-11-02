@@ -568,7 +568,14 @@ class AddPunchDialog(QDialog):
         middle = QVBoxLayout()
         middle.addWidget(_label("Type"))
         self.event_type = QComboBox()
-        for value in (PunchType.IN, PunchType.OUT):
+        for value in (
+            PunchType.IN,
+            PunchType.BREAK_OUT,
+            PunchType.BREAK_IN,
+            PunchType.TEMP_OUT,
+            PunchType.RETURN,
+            PunchType.OUT,
+        ):
             self.event_type.addItem(value.label, value.value)
         middle.addWidget(self.event_type)
         row.addLayout(middle)

@@ -7,12 +7,11 @@ salon ne doit pas être noyé par deux cents pointages par jour.
 from __future__ import annotations
 
 import json
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time
 
 import pytest
 from sqlalchemy import select
 
-from cscom.core.clock import local_today
 from cscom.core.enums import AuditCategory, DeviceType, Severity
 from cscom.data import schema
 from cscom.data.database import connection, transaction
@@ -23,6 +22,8 @@ from cscom.services.bootstrap_service import BootstrapService
 from cscom.services.context import AppContext
 from cscom.services.employee_service import EmployeeForm, EmployeeService
 from cscom.services.punch_service import PunchService
+
+WORKING_DAY = date(2026, 8, 24)
 
 
 @pytest.fixture
@@ -115,7 +116,7 @@ def test_a_security_event_goes_to_the_security_channel(centre) -> None:
 
 def test_a_normal_punch_leaves_the_queue_empty(centre) -> None:
     context, _, code = centre
-    moment = datetime.combine(local_today() - timedelta(days=1), time(7, 52))
+    moment = datetime.combine(WORKING_DAY, time(7, 52))
 
     with transaction() as conn:
         PunchService(context).execute(conn, code, face_score=0.9, moment=moment)
@@ -132,7 +133,7 @@ def test_a_normal_punch_leaves_the_queue_empty(centre) -> None:
 def test_a_late_punch_is_queued(centre) -> None:
     """Un retard mérite une notification immédiate."""
     context, _, code = centre
-    moment = datetime.combine(local_today() - timedelta(days=1), time(8, 40))
+    moment = datetime.combine(WORKING_DAY, time(8, 40))
 
     with transaction() as conn:
         PunchService(context).execute(conn, code, face_score=0.9, moment=moment)

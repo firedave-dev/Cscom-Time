@@ -65,9 +65,7 @@ class KpiCard(Card):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent, padding=18)
-        # Hauteur commune : sans cela, la seule carte portant une précision
-        # sous la valeur est plus haute que ses voisines et la rangée louche.
-        self.setFixedHeight(116)
+        self.setMinimumHeight(100)
 
         self._value = QLabel(value)
         self._value.setObjectName("KpiValue")
@@ -134,7 +132,7 @@ class SearchField(QLineEdit):
         self.setObjectName("Search")
         self.setPlaceholderText(placeholder)
         self.setClearButtonEnabled(True)
-        self.setMinimumWidth(260)
+        self.setMinimumWidth(180)
 
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)

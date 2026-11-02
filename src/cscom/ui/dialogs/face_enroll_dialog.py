@@ -63,7 +63,7 @@ class FaceEnrollDialog(QDialog):
         self._busy = False
 
         self.setWindowTitle("Enregistrer le visage")
-        self.setMinimumSize(880, 640)
+        self.setMinimumSize(640, 460)
         self.setObjectName("Root")
         self._build()
 
@@ -98,7 +98,7 @@ class FaceEnrollDialog(QDialog):
         self.preview = QLabel()
         self.preview.setObjectName("KioskPreview")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview.setMinimumSize(520, 400)
+        self.preview.setMinimumSize(300, 220)
         body.addWidget(self.preview, 3)
 
         side = Card()

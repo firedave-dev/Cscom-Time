@@ -309,7 +309,9 @@ CREATE TABLE attendance_events (
     employee_uuid     TEXT NOT NULL REFERENCES employees(uuid),
     device_uuid       TEXT NOT NULL REFERENCES devices(uuid),
     work_date         TEXT NOT NULL,        -- journée de rattachement (gère les gardes de nuit)
-    event_type        TEXT NOT NULL CHECK (event_type IN ('IN','OUT','BREAK_OUT','BREAK_IN')),
+    event_type        TEXT NOT NULL CHECK (
+        event_type IN ('IN','OUT','BREAK_OUT','BREAK_IN','TEMP_OUT','RETURN')
+    ),
     event_time        TEXT NOT NULL,        -- UTC
     local_time        TEXT NOT NULL,        -- affichage, dénormalisé volontairement
 

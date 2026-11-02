@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 import pytest
 from sqlalchemy import select
@@ -18,6 +18,8 @@ from cscom.services.bootstrap_service import BootstrapService
 from cscom.services.context import AppContext, PermissionDenied
 from cscom.services.employee_service import EmployeeForm, EmployeeService
 from cscom.services.punch_service import PunchService
+
+WORKING_DAY = date(2026, 8, 24)
 
 
 @pytest.fixture
@@ -165,7 +167,7 @@ def test_closing_an_alert_requires_a_note_and_is_journalised(centre) -> None:
 def test_correcting_a_punch_keeps_the_original(centre) -> None:
     """Le cœur de la traçabilité : rien n'est écrasé."""
     context, employee, code = centre
-    day = local_today() - timedelta(days=1)
+    day = WORKING_DAY
     moment = datetime.combine(day, time(8, 30))
 
     with transaction() as conn:
@@ -194,7 +196,7 @@ def test_correcting_a_punch_keeps_the_original(centre) -> None:
 
 def test_correction_without_justification_is_refused(centre) -> None:
     context, employee, code = centre
-    day = local_today() - timedelta(days=1)
+    day = WORKING_DAY
     with transaction() as conn:
         PunchService(context).execute(
             conn, code, face_score=0.9, moment=datetime.combine(day, time(8, 30))
@@ -213,7 +215,7 @@ def test_correction_without_justification_is_refused(centre) -> None:
 
 def test_correction_recomputes_the_day(centre) -> None:
     context, employee, code = centre
-    day = local_today() - timedelta(days=1)
+    day = WORKING_DAY
 
     with transaction() as conn:
         PunchService(context).execute(
@@ -248,7 +250,7 @@ def test_correction_recomputes_the_day(centre) -> None:
 def test_adding_a_missing_punch(centre) -> None:
     """H12 — l'application n'invente rien, mais l'admin peut régulariser."""
     context, employee, code = centre
-    day = local_today() - timedelta(days=1)
+    day = WORKING_DAY
 
     with transaction() as conn:
         PunchService(context).execute(
@@ -278,7 +280,7 @@ def test_adding_a_missing_punch(centre) -> None:
 
 def test_cancelling_a_punch_removes_it_from_the_computation(centre) -> None:
     context, employee, code = centre
-    day = local_today() - timedelta(days=1)
+    day = WORKING_DAY
 
     with transaction() as conn:
         PunchService(context).execute(
@@ -304,7 +306,7 @@ def test_cancelling_a_punch_removes_it_from_the_computation(centre) -> None:
 
 def test_pointage_account_cannot_correct(centre) -> None:
     context, employee, code = centre
-    day = local_today() - timedelta(days=1)
+    day = WORKING_DAY
     with transaction() as conn:
         PunchService(context).execute(
             conn, code, face_score=0.9, moment=datetime.combine(day, time(8, 30))

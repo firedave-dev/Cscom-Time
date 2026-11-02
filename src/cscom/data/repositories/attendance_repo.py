@@ -8,7 +8,7 @@ synchronisation sans conflit et l'historique inattaquable.
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, time
 
 from sqlalchemy import and_, func, insert, select, update
 from sqlalchemy.engine import Connection, Row
@@ -297,14 +297,24 @@ def _parse_local(value: str | None) -> datetime | None:
         return None
 
 
-def work_date_for(moment: datetime, *, shift_crosses_midnight: bool = False) -> str:
+def work_date_for(
+    moment: datetime,
+    *,
+    shift_crosses_midnight: bool = False,
+    shift_end: time | None = None,
+) -> str:
     """Journée de rattachement d'un pointage.
 
     Une garde de nuit commencée le 24 à 20h et terminée le 25 à 8h est
-    rattachée au **jour de début** (décision G3). Concrètement, un pointage
-    fait avant 05h00 appartient à la veille.
+    rattachée au **jour de début** (décision G3). ``shift_end`` permet de
+    couvrir l'heure réelle de fin de l'horaire de nuit ; 05h00 reste le seuil
+    historique pour les appelants qui ne fournissent pas cet horaire.
     """
     day: date = moment.date()
-    if shift_crosses_midnight and moment.hour < 5:
+    local_time = moment.timetz().replace(tzinfo=None)
+    before_shift_end = (
+        local_time <= shift_end if shift_end is not None else moment.hour < 5
+    )
+    if shift_crosses_midnight and before_shift_end:
         day = date.fromordinal(day.toordinal() - 1)
     return day.isoformat()

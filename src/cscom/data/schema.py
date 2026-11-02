@@ -429,7 +429,8 @@ attendance_events = Table(
     Column("created_by", String(36)),
     *sync_columns(),
     CheckConstraint(
-        "event_type IN ('IN','OUT','BREAK_OUT','BREAK_IN')", name="ck_punch_type"
+        "event_type IN ('IN','OUT','BREAK_OUT','BREAK_IN','TEMP_OUT','RETURN')",
+        name="ck_punch_type",
     ),
     CheckConstraint(
         "method IN ('QR_FACE','QR_ONLY','FACE_ONLY','MANUAL','IMPORT','AUTO_CLOSE')",

@@ -5,7 +5,7 @@ synchronisation, webhooks Discord, seuils de reconnaissance faciale. C'est
 précisément pour cela que l'écran n'apparaît pas dans la navigation des autres
 rôles.
 
-Les secrets (adresse MongoDB, adresses Discord) ne sont jamais réaffichés une
+Les secrets (jeton de poste, adresses Discord) ne sont jamais réaffichés une
 fois enregistrés : on indique seulement qu'ils sont configurés. Un écran qui
 réaffiche un mot de passe en clair est un écran qu'on photographie.
 """
@@ -15,6 +15,7 @@ from __future__ import annotations
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QDialog,
     QDoubleSpinBox,
     QHBoxLayout,
@@ -22,6 +23,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QSlider,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -39,6 +41,12 @@ from cscom.data.database import connection, transaction
 from cscom.data.repositories.user_repo import DeviceRepository, UserRepository
 from cscom.services.auth_service import AuthService
 from cscom.services.context import AppContext
+from cscom.services.device_settings import (
+    AUDIO_ENABLED,
+    AUDIO_VOLUME,
+    audio_settings,
+    set_value,
+)
 from cscom.sync.engine import count_conflicts, pending_conflicts, resolve_conflict
 from cscom.ui.widgets.common import (
     Card,
@@ -150,26 +158,25 @@ class AdminView(QWidget):
 
         card = Card()
         card.add_title(
-            "Base centrale MongoDB",
+            "API centrale",
             "Tant qu'aucune adresse n'est enregistrée, l'application fonctionne "
             "normalement en local et conserve tout ce qui reste à envoyer.",
         )
         body = card.body()
 
-        self.mongo_state = QLabel()
-        self.mongo_state.setWordWrap(True)
-        body.addWidget(self.mongo_state)
+        self.api_state = QLabel()
+        self.api_state.setWordWrap(True)
+        body.addWidget(self.api_state)
 
-        body.addWidget(_label("Adresse de connexion (mongodb+srv://…)"))
-        self.mongo_uri = QLineEdit()
-        self.mongo_uri.setEchoMode(QLineEdit.EchoMode.Password)
-        self.mongo_uri.setPlaceholderText("Saisir pour remplacer l'adresse existante")
-        body.addWidget(self.mongo_uri)
+        body.addWidget(_label("Adresse HTTPS de l'API"))
+        self.api_url = QLineEdit()
+        self.api_url.setPlaceholderText("https://api.centre.example")
+        body.addWidget(self.api_url)
 
         row = QHBoxLayout()
-        row.addWidget(ghost_button("Tester la connexion", self._test_mongo))
+        row.addWidget(ghost_button("Tester la connexion", self._test_api))
         row.addStretch()
-        row.addWidget(primary_button("Enregistrer l'adresse", self._save_mongo))
+        row.addWidget(primary_button("Enregistrer l'adresse", self._save_api))
         body.addLayout(row)
         layout.addWidget(card)
 
@@ -270,6 +277,30 @@ class AdminView(QWidget):
         camera.body().addLayout(camera_row)
         layout.addWidget(camera)
 
+        audio = Card()
+        audio.add_title(
+            "Sons et annonces vocales",
+            "Annonces hors ligne de Windows. Le volume règle la voix ; les sons "
+            "système restent discrets.",
+        )
+        audio_row = QHBoxLayout()
+        self.audio_enabled = QCheckBox("Activer les retours audio")
+        audio_row.addWidget(self.audio_enabled, 1)
+        audio_row.addWidget(_label("Volume vocal"))
+        self.audio_volume = QSlider(Qt.Orientation.Horizontal)
+        self.audio_volume.setRange(0, 100)
+        self.audio_volume.setMinimumWidth(100)
+        audio_row.addWidget(self.audio_volume, 1)
+        self.audio_volume_label = QLabel("80 %")
+        self.audio_volume_label.setMinimumWidth(42)
+        self.audio_volume.valueChanged.connect(
+            lambda value: self.audio_volume_label.setText(f"{value} %")
+        )
+        audio_row.addWidget(self.audio_volume_label)
+        audio_row.addWidget(primary_button("Enregistrer", self._save_audio_settings))
+        audio.body().addLayout(audio_row)
+        layout.addWidget(audio)
+
         card = Card()
         card.add_title(
             "Reconnaissance faciale",
@@ -328,6 +359,7 @@ class AdminView(QWidget):
                     schema.app_settings.c.key == "face.threshold"
                 )
             ).scalar()
+            audio_enabled, audio_volume = audio_settings(conn)
 
         self.kpi_accounts.set_value(
             str(sum(1 for row in self._accounts if row.is_active))
@@ -342,10 +374,10 @@ class AdminView(QWidget):
         self._fill_devices()
         self._fill_conflicts()
 
-        configured = store.mongo_uri()
-        self.mongo_state.setText(
-            "✅ Une adresse est enregistrée. La synchronisation partira dès "
-            "qu'une connexion sera disponible."
+        configured = store.api_url()
+        self.api_state.setText(
+            "✅ L'adresse de l'API est enregistrée. La synchronisation passera "
+            "par le service central dès qu'une connexion sera disponible."
             if configured
             else "⚠️ Aucune adresse enregistrée. L'application fonctionne en local "
             "et conserve tout ce qui reste à envoyer."
@@ -362,6 +394,8 @@ class AdminView(QWidget):
             self.face_threshold.setValue(float(threshold) if threshold else 0.60)
         except (TypeError, ValueError):
             self.face_threshold.setValue(0.60)
+        self.audio_enabled.setChecked(audio_enabled)
+        self.audio_volume.setValue(audio_volume)
 
         from cscom.services.device_settings import camera_index, camera_label
 
@@ -487,30 +521,35 @@ class AdminView(QWidget):
 
     # --- Actions synchronisation ---------------------------------------------
 
-    def _save_mongo(self) -> None:
-        uri = self.mongo_uri.text().strip()
-        if not uri:
+    def _save_api(self) -> None:
+        api_url = self.api_url.text().strip().rstrip("/")
+        if not api_url:
             notify(self, "Saisissez une adresse.", "warning")
             return
-        if not uri.startswith(("mongodb://", "mongodb+srv://")):
-            notify(self, "L'adresse doit commencer par mongodb:// ou mongodb+srv://", "error")
+        from cscom.sync.api_backend import ApiBackend
+
+        try:
+            validator = ApiBackend(api_url)
+            validator.close()
+        except ValueError as error:
+            notify(self, str(error), "error")
             return
 
-        get_store().set_mongo_uri(uri)
-        self.mongo_uri.clear()
-        notify(self, "Adresse enregistrée et chiffrée.", "success")
+        get_store().set_api_url(api_url)
+        self.api_url.clear()
+        notify(self, "Adresse de l'API enregistrée.", "success")
         self.refresh()
 
-    def _test_mongo(self) -> None:
-        uri = self.mongo_uri.text().strip() or get_store().mongo_uri()
-        if not uri:
+    def _test_api(self) -> None:
+        api_url = self.api_url.text().strip() or get_store().api_url()
+        if not api_url:
             notify(self, "Aucune adresse à tester.", "warning")
             return
 
-        from cscom.sync.backend import MongoBackend
+        from cscom.sync.api_backend import ApiBackend
 
         try:
-            backend = MongoBackend(uri)
+            backend = ApiBackend(api_url, get_store().device_token())
             reachable = backend.ping()
             backend.close()
         except Exception as error:  # pragma: no cover - dépend du réseau
@@ -519,7 +558,7 @@ class AdminView(QWidget):
 
         notify(
             self,
-            "Base centrale joignable." if reachable else "La base ne répond pas.",
+            "API centrale joignable." if reachable else "L'API ne répond pas.",
             "success" if reachable else "error",
         )
 
@@ -619,6 +658,22 @@ class AdminView(QWidget):
         with transaction() as conn:
             set_value(conn, FACE_THRESHOLD, value, user_uuid=self.ctx.write.user_uuid)
         notify(self, f"Seuil enregistré à {value}.", "success")
+
+    def _save_audio_settings(self) -> None:
+        with transaction() as conn:
+            set_value(
+                conn,
+                AUDIO_ENABLED,
+                str(self.audio_enabled.isChecked()).lower(),
+                user_uuid=self.ctx.write.user_uuid,
+            )
+            set_value(
+                conn,
+                AUDIO_VOLUME,
+                self.audio_volume.value(),
+                user_uuid=self.ctx.write.user_uuid,
+            )
+        notify(self, "Réglages audio enregistrés sur ce poste.", "success")
 
 
 class _ShowPasswordDialog(QDialog):

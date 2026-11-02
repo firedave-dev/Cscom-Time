@@ -18,10 +18,12 @@ from PyQt6.QtWidgets import (
     QDateEdit,
     QDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
+    QScrollArea,
     QSpinBox,
     QTabWidget,
     QVBoxLayout,
@@ -66,7 +68,7 @@ class EmployeeFormDialog(QDialog):
         self.setWindowTitle(
             "Modifier la fiche" if employee is not None else "Nouvel employé"
         )
-        self.setMinimumSize(640, 620)
+        self.setMinimumSize(560, 440)
         self.setObjectName("Root")
 
         self._services: list[Row] = []
@@ -87,9 +89,16 @@ class EmployeeFormDialog(QDialog):
         layout.addWidget(hint)
 
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_identity_tab(), "Identité")
-        self.tabs.addTab(self._build_job_tab(), "Poste et contrat")
-        self.tabs.addTab(self._build_contact_tab(), "Contact")
+        for label, page in (
+            ("Identité", self._build_identity_tab()),
+            ("Poste et contrat", self._build_job_tab()),
+            ("Contact", self._build_contact_tab()),
+        ):
+            scroll = QScrollArea()
+            scroll.setWidget(page)
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            self.tabs.addTab(scroll, label)
         layout.addWidget(self.tabs, 1)
 
         self.error = QLabel()

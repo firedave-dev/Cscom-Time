@@ -1,8 +1,7 @@
-"""Accès à la base centrale, derrière une interface.
+"""Contrat de synchronisation et backend MongoDB réservé au serveur API.
 
-Le reste de l'application ne connaît que ``SyncBackend``. C'est ce qui permettra
-de passer de MongoDB direct (option B, retenue) à une API HTTPS (option C) sans
-toucher au moteur de synchronisation : voir docs/03-mongodb-sync.md §1.
+Le client de bureau utilise ``ApiBackend``. Le serveur seul instancie
+``MongoBackend`` ; le moteur de synchronisation dépend du contrat ``SyncBackend``.
 
 Convention : ``_id`` du document = ``uuid`` local. Un enregistrement porte donc
 le même identifiant partout, ce qui rend les doublons structurellement
@@ -14,6 +13,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any
+
+from cscom.core.security.activation import secret_digest
 
 ORG_DOCUMENT_ID = "cscom-socoura"
 
@@ -119,11 +120,9 @@ class SyncBackend(ABC):
 
 
 class MongoBackend(SyncBackend):
-    """Implémentation MongoDB (option B).
+    """Implémentation MongoDB utilisée exclusivement par le service API.
 
-    Les identifiants ne transitent jamais en clair : l'URI est lue depuis le
-    coffre chiffré du poste. Le poste doit en outre être approuvé côté serveur,
-    ce qui reste le seul garde-fou efficace si l'URI venait à fuiter.
+    Les postes clients ne reçoivent jamais l'URI ni d'identifiants MongoDB.
     """
 
     def __init__(
@@ -157,12 +156,7 @@ class MongoBackend(SyncBackend):
             return None
 
     def device_status(self, device_uuid: str) -> str | None:
-        try:
-            document = self._db["devices"].find_one(
-                {"_id": device_uuid}, {"status": 1}
-            )
-        except Exception:
-            return None
+        document = self._db["devices"].find_one({"_id": device_uuid}, {"status": 1})
         return document.get("status") if document else None
 
     def claim_activation(self, code: str, device: dict[str, Any]) -> dict[str, Any] | None:
@@ -174,27 +168,48 @@ class MongoBackend(SyncBackend):
         """
         from datetime import UTC, datetime
 
-        try:
-            return self._db["devices"].find_one_and_update(
-                {"activationCode": code.strip().upper(), "status": "PENDING"},
-                {
-                    "$set": {
-                        **device,
-                        "status": "APPROVED",
-                        "activatedAt": datetime.now(UTC),
-                    }
-                },
-                return_document=True,
-            )
-        except Exception:
-            return None
+        from pymongo import ReturnDocument
+
+        normalized = code.strip().upper()
+        query: dict[str, Any] = {
+            "status": "PENDING",
+            "$or": [
+                {"activationCodeHash": secret_digest(normalized)},
+                {"activationCode": normalized},
+            ],
+        }
+        expected_id = device.get("expectedDeviceId")
+        if expected_id:
+            query["_id"] = expected_id
+
+        updates = {
+            "status": "APPROVED",
+            "tokenHash": device["tokenHash"],
+            "activatedAt": datetime.now(UTC),
+            "hostname": device.get("hostname"),
+            "appVersion": device.get("appVersion"),
+        }
+        return self._db["devices"].find_one_and_update(
+            query,
+            {
+                "$set": updates,
+                "$unset": {"activationCode": "", "activationCodeHash": ""},
+            },
+            return_document=ReturnDocument.AFTER,
+        )
 
     # --- Lecture -------------------------------------------------------------
 
     def pull(self, table: str, cursor: str | None, limit: int) -> list[RemoteDocument]:
         query: dict[str, Any] = {}
         if cursor:
-            query["serverUpdatedAt"] = {"$gt": cursor}
+            from datetime import datetime
+
+            try:
+                cursor_value = datetime.fromisoformat(cursor.replace("Z", "+00:00"))
+            except ValueError:
+                cursor_value = cursor
+            query["serverUpdatedAt"] = {"$gt": cursor_value}
 
         documents = (
             self._db[table]

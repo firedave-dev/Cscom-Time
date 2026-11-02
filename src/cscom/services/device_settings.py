@@ -23,6 +23,8 @@ from cscom.data import schema
 CAMERA_INDEX = "camera.index"
 CAMERA_LABEL = "camera.label"
 FACE_THRESHOLD = "face.threshold"
+AUDIO_ENABLED = "audio.enabled"
+AUDIO_VOLUME = "audio.volume"
 
 _DEFINITIONS: dict[str, dict[str, Any]] = {
     CAMERA_INDEX: {
@@ -41,6 +43,18 @@ _DEFINITIONS: dict[str, dict[str, Any]] = {
         "label": "Seuil de reconnaissance faciale",
         "value_type": "float",
         "category": "security",
+        "is_synced": False,
+    },
+    AUDIO_ENABLED: {
+        "label": "Sons et annonces vocales",
+        "value_type": "bool",
+        "category": "general",
+        "is_synced": False,
+    },
+    AUDIO_VOLUME: {
+        "label": "Volume des annonces vocales",
+        "value_type": "int",
+        "category": "general",
         "is_synced": False,
     },
 }
@@ -121,6 +135,18 @@ def face_threshold(conn: Connection, default: float = 0.60) -> float:
         return float(raw) if raw else default
     except (TypeError, ValueError):
         return default
+
+
+def audio_settings(conn: Connection) -> tuple[bool, int]:
+    """Réglages audio propres au poste, avec des valeurs sûres par défaut."""
+    enabled_value = get(conn, AUDIO_ENABLED, "true")
+    enabled = str(enabled_value).strip().lower() not in {"0", "false", "no", "off"}
+    volume_value = get(conn, AUDIO_VOLUME, "80")
+    try:
+        volume = int(volume_value)
+    except (TypeError, ValueError):
+        volume = 80
+    return enabled, max(0, min(100, volume))
 
 
 def resolve_camera_index() -> int | None:

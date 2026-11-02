@@ -7,11 +7,14 @@ scénarios vérifiables automatiquement.
 
 from __future__ import annotations
 
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 
 import pytest
-from sqlalchemy import select
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import select, update
 
+from cscom.config import paths
 from cscom.core.enums import (
     AnomalyCode,
     BadgeRevokeReason,
@@ -20,7 +23,8 @@ from cscom.core.enums import (
     PunchType,
 )
 from cscom.data import schema
-from cscom.data.database import connection, transaction
+from cscom.data.database import connection, get_engine, transaction
+from cscom.data.migrator import upgrade_to_head
 from cscom.data.repositories.attendance_repo import work_date_for
 from cscom.services.auth_service import AuthService
 from cscom.services.bootstrap_service import BootstrapService
@@ -129,7 +133,13 @@ def test_second_punch_is_a_departure(kiosk) -> None:
     with transaction() as conn:
         service.execute(conn, code, face_score=0.9, moment=at(7, 52))
     with transaction() as conn:
-        outcome = service.execute(conn, code, face_score=0.9, moment=at(16, 4))
+        outcome = service.execute(
+            conn,
+            code,
+            face_score=0.9,
+            moment=at(16, 4),
+            requested_type=PunchType.OUT,
+        )
 
     assert outcome.recorded
     assert outcome.event_type is PunchType.OUT
@@ -164,15 +174,15 @@ def test_double_scan_is_shown_but_not_recorded(kiosk) -> None:
     assert len(events) == 1
 
 
-def test_punch_outside_opening_hours_is_refused(kiosk) -> None:
+def test_punch_before_the_old_opening_window_is_accepted(kiosk) -> None:
     context, _, code = kiosk
     with transaction() as conn:
         outcome = PunchService(context).execute(
             conn, code, face_score=0.9, moment=at(3, 30)
         )
 
-    assert not outcome.recorded
-    assert outcome.anomaly is AnomalyCode.OUT_OF_RANGE
+    assert outcome.recorded
+    assert outcome.event_type is PunchType.IN
 
 
 # --- Traçabilité --------------------------------------------------------------
@@ -259,7 +269,13 @@ def test_day_summary_is_recomputed_after_each_punch(kiosk) -> None:
     with transaction() as conn:
         service.execute(conn, code, face_score=0.9, moment=at(7, 55))
     with transaction() as conn:
-        service.execute(conn, code, face_score=0.9, moment=at(16, 5))
+        service.execute(
+            conn,
+            code,
+            face_score=0.9,
+            moment=at(16, 5),
+            requested_type=PunchType.OUT,
+        )
 
     with connection() as conn:
         day = conn.execute(
@@ -273,6 +289,321 @@ def test_day_summary_is_recomputed_after_each_punch(kiosk) -> None:
     assert day.last_out == "16:05"
     assert day.worked_minutes == 430  # pause d'une heure déduite
     assert day.expected_minutes == 420
+
+
+def test_normal_day_scans_require_an_explicit_movement_choice(kiosk) -> None:
+    context, uuid, code = kiosk
+    service = PunchService(context)
+    with transaction() as conn:
+        service.execute(conn, code, face_score=0.9, moment=at(8, 0))
+    with transaction() as conn:
+        premature = service.execute(conn, code, face_score=0.9, moment=at(8, 5))
+    assert not premature.recorded
+    assert not premature.available_types
+
+    with transaction() as conn:
+        options = service.execute(conn, code, face_score=0.9, moment=at(12, 0))
+    assert options.available_types == (
+        PunchType.BREAK_OUT,
+        PunchType.TEMP_OUT,
+        PunchType.OUT,
+    )
+
+    with transaction() as conn:
+        service.execute(
+            conn,
+            code,
+            face_score=0.9,
+            moment=at(12, 0),
+            requested_type=PunchType.BREAK_OUT,
+            confirmation=True,
+        )
+    with transaction() as conn:
+        service.execute(
+            conn,
+            code,
+            face_score=0.9,
+            moment=at(13, 0),
+            requested_type=PunchType.BREAK_IN,
+            confirmation=True,
+        )
+    with transaction() as conn:
+        service.execute(
+            conn,
+            code,
+            face_score=0.9,
+            moment=at(16, 0),
+            requested_type=PunchType.OUT,
+            confirmation=True,
+        )
+
+    with connection() as conn:
+        events = service.events.events_for_day(conn, uuid, MONDAY)
+        day = conn.execute(
+            select(schema.attendance_days).where(
+                schema.attendance_days.c.employee_uuid == uuid
+            )
+        ).one()
+    assert [PunchType(event.event_type) for event in events] == [
+        PunchType.IN,
+        PunchType.BREAK_OUT,
+        PunchType.BREAK_IN,
+        PunchType.OUT,
+    ]
+    assert day.worked_minutes == 420
+
+
+def test_temporary_exit_is_excluded_from_confirmed_presence(kiosk) -> None:
+    context, uuid, code = kiosk
+    service = PunchService(context)
+    for moment, event_type in (
+        (at(8, 0), PunchType.IN),
+        (at(10, 0), PunchType.TEMP_OUT),
+        (at(11, 0), PunchType.RETURN),
+        (at(16, 0), PunchType.OUT),
+    ):
+        with transaction() as conn:
+            service.execute(
+                conn,
+                code,
+                face_score=0.9,
+                moment=moment,
+                requested_type=None if event_type is PunchType.IN else event_type,
+                confirmation=True,
+            )
+
+    with connection() as conn:
+        day = conn.execute(
+            select(schema.attendance_days).where(
+                schema.attendance_days.c.employee_uuid == uuid
+            )
+        ).one()
+    assert day.worked_minutes == 360
+
+
+def test_night_shift_departure_next_morning_uses_start_date(kiosk) -> None:
+    context, uuid, code = kiosk
+    with transaction() as conn:
+        schedule_uuid = conn.execute(
+            select(schema.work_schedules.c.uuid).where(
+                schema.work_schedules.c.is_default.is_(True)
+            )
+        ).scalar_one()
+        conn.execute(
+            update(schema.work_schedule_days)
+            .where(
+                schema.work_schedule_days.c.schedule_uuid == schedule_uuid,
+                schema.work_schedule_days.c.weekday == 1,
+            )
+            .values(
+                start_time="20:00",
+                end_time="08:00",
+                crosses_midnight=True,
+                break_start=None,
+                break_end=None,
+            )
+        )
+
+    service = PunchService(context)
+    for moment, event_type in (
+        (at(20, 0), PunchType.IN),
+        (at(23, 0), PunchType.TEMP_OUT),
+        (at(23, 30), PunchType.RETURN),
+        (datetime(2026, 8, 25, 6, 0), PunchType.OUT),
+    ):
+        with transaction() as conn:
+            service.execute(
+                conn,
+                code,
+                face_score=0.9,
+                moment=moment,
+                requested_type=None if event_type is PunchType.IN else event_type,
+                confirmation=True,
+            )
+
+    with connection() as conn:
+        day = conn.execute(
+            select(schema.attendance_days).where(
+                schema.attendance_days.c.employee_uuid == uuid,
+                schema.attendance_days.c.work_date == MONDAY,
+            )
+        ).one()
+        events = service.events.events_for_day(conn, uuid, MONDAY)
+    assert day.last_out == "06:00"
+    assert day.worked_minutes == 570
+    assert day.early_leave_min == 120
+    assert [PunchType(event.event_type) for event in events] == [
+        PunchType.IN,
+        PunchType.TEMP_OUT,
+        PunchType.RETURN,
+        PunchType.OUT,
+    ]
+
+
+def test_late_night_departure_stays_on_start_date_until_next_shift(kiosk) -> None:
+    context, uuid, code = kiosk
+    with transaction() as conn:
+        schedule_uuid = conn.execute(
+            select(schema.work_schedules.c.uuid).where(
+                schema.work_schedules.c.is_default.is_(True)
+            )
+        ).scalar_one()
+        conn.execute(
+            update(schema.work_schedule_days)
+            .where(
+                schema.work_schedule_days.c.schedule_uuid == schedule_uuid,
+                schema.work_schedule_days.c.weekday.in_((1, 2)),
+            )
+            .values(
+                start_time="20:00",
+                end_time="08:00",
+                crosses_midnight=True,
+                break_start=None,
+                break_end=None,
+            )
+        )
+
+    service = PunchService(context)
+    with transaction() as conn:
+        service.execute(conn, code, face_score=0.9, moment=at(20, 0))
+
+    next_day = datetime.fromisoformat(MONDAY) + timedelta(days=1)
+    late_departure = next_day.replace(hour=9)
+    with connection() as conn:
+        decision, work_date, _ = service.evaluate(conn, uuid, late_departure)
+    assert work_date == MONDAY
+    assert decision.available_types == (
+        PunchType.BREAK_OUT,
+        PunchType.TEMP_OUT,
+        PunchType.OUT,
+    )
+
+    next_shift = next_day.replace(hour=20)
+    with connection() as conn:
+        decision, work_date, _ = service.evaluate(conn, uuid, next_shift)
+    assert work_date == next_day.date().isoformat()
+    assert decision.event_type is PunchType.IN
+
+    with transaction() as conn:
+        outcome = service.execute(
+            conn,
+            code,
+            face_score=0.9,
+            moment=late_departure,
+            requested_type=PunchType.OUT,
+        )
+    assert outcome.recorded
+    assert outcome.event_type is PunchType.OUT
+
+    with connection() as conn:
+        decision, work_date, _ = service.evaluate(conn, uuid, next_shift)
+    assert work_date == next_day.date().isoformat()
+    assert decision.event_type is PunchType.IN
+
+
+def test_open_night_shift_survives_a_rest_day_until_next_planned_start(kiosk) -> None:
+    context, uuid, code = kiosk
+    with transaction() as conn:
+        schedule_uuid = conn.execute(
+            select(schema.work_schedules.c.uuid).where(
+                schema.work_schedules.c.is_default.is_(True)
+            )
+        ).scalar_one()
+        conn.execute(
+            update(schema.work_schedule_days)
+            .where(
+                schema.work_schedule_days.c.schedule_uuid == schedule_uuid,
+                schema.work_schedule_days.c.weekday == 1,
+            )
+            .values(
+                start_time="20:00",
+                end_time="08:00",
+                crosses_midnight=True,
+                break_start=None,
+                break_end=None,
+            )
+        )
+        conn.execute(
+            update(schema.work_schedule_days)
+            .where(
+                schema.work_schedule_days.c.schedule_uuid == schedule_uuid,
+                schema.work_schedule_days.c.weekday == 2,
+            )
+            .values(is_working_day=False)
+        )
+        conn.execute(
+            update(schema.work_schedule_days)
+            .where(
+                schema.work_schedule_days.c.schedule_uuid == schedule_uuid,
+                schema.work_schedule_days.c.weekday == 3,
+            )
+            .values(
+                start_time="20:00",
+                end_time="08:00",
+                crosses_midnight=True,
+                break_start=None,
+                break_end=None,
+            )
+        )
+
+    service = PunchService(context)
+    with transaction() as conn:
+        service.execute(conn, code, face_score=0.9, moment=at(20, 0))
+
+    next_day = datetime.fromisoformat(MONDAY) + timedelta(days=1)
+    with connection() as conn:
+        decision, work_date, _ = service.evaluate(
+            conn, uuid, next_day.replace(hour=9)
+        )
+    assert work_date == MONDAY
+    assert not decision.accepted
+    assert PunchType.OUT in decision.available_types
+
+
+def test_new_movement_migration_preserves_existing_events(kiosk) -> None:
+    context, uuid, code = kiosk
+    with transaction() as conn:
+        PunchService(context).execute(conn, code, face_score=0.9, moment=at(8, 0))
+
+    engine = get_engine()
+    config = Config()
+    config.set_main_option("script_location", str(paths.migrations_dir()))
+    config.set_main_option("sqlalchemy.url", str(engine.url))
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0001_socle_initial")
+
+    with connection() as conn:
+        before = PunchService(context).events.events_for_day(conn, uuid, MONDAY)
+    assert len(before) == 1
+
+    upgrade_to_head(engine)
+    with transaction() as conn:
+        outcome = PunchService(context).execute(
+            conn,
+            code,
+            face_score=0.9,
+            moment=at(10, 0),
+            requested_type=PunchType.TEMP_OUT,
+            confirmation=True,
+        )
+    assert outcome.recorded
+    assert outcome.event_type is PunchType.TEMP_OUT
+
+    with connection() as conn:
+        after = PunchService(context).events.events_for_day(conn, uuid, MONDAY)
+    assert [PunchType(event.event_type) for event in after] == [
+        PunchType.IN,
+        PunchType.TEMP_OUT,
+    ]
+
+    with pytest.raises(RuntimeError, match="TEMP_OUT or RETURN"), engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0001_socle_initial")
+
+    with connection() as conn:
+        retained = PunchService(context).events.events_for_day(conn, uuid, MONDAY)
+    assert len(retained) == 2
 
 
 def test_day_in_progress_is_not_flagged_incomplete(kiosk) -> None:
@@ -378,5 +709,11 @@ def test_naive_and_aware_moments_are_both_accepted(kiosk) -> None:
         assert service.execute(conn, code, face_score=0.9, moment=naive).recorded
 
     with transaction() as conn:
-        outcome = service.execute(conn, code, face_score=0.9, moment=aware.replace(hour=16))
+        outcome = service.execute(
+            conn,
+            code,
+            face_score=0.9,
+            moment=aware.replace(hour=16),
+            requested_type=PunchType.OUT,
+        )
     assert outcome.recorded

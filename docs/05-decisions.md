@@ -427,3 +427,77 @@ des messages cassaient les chaînes en cours. Le script échouait à l'analyse
 tout en renvoyant un code de sortie 0 — une construction qui ne construit rien
 et qui se déclare satisfaite. Un BOM a été ajouté ; le script fonctionne
 maintenant sous les deux PowerShell.
+
+---
+
+## Journal — 2 novembre 2026 : API centrale
+
+**Décision retenue.** Les postes ne se connectent plus directement à MongoDB.
+L'API FastAPI est l'unique passerelle pour l'activation et la synchronisation
+complète ; les opérations locales restent disponibles hors ligne sans limite
+de durée. Une révocation est appliquée lorsque le poste reprend contact avec
+l'API.
+
+Chaque poste reçoit un jeton distinct de son type d'appareil et du rôle de son
+compte utilisateur. Les condensats des jetons et des codes d'activation sont
+stockés côté serveur. Les outils de gestion ciblent les postes par leur ID,
+jamais par leur seul nom.
+
+---
+
+## Journal — 30 octobre 2026 : moteur de pointage multi-périodes
+
+### Événements et transitions
+
+Les mouvements distincts sont l'arrivée (`IN`), le début et la fin de pause
+(`BREAK_OUT`, `BREAK_IN`), la sortie temporaire et le retour (`TEMP_OUT`,
+`RETURN`), puis le départ définitif (`OUT`). Un départ définitif ferme une
+période mais n'interdit pas une nouvelle arrivée le même jour. Les périodes
+fermées restent toutes comptabilisées.
+
+Un scan identique à moins de 3 minutes reste un doublon. Un mouvement explicite
+entre 3 et 15 minutes demande confirmation. Une sortie explicite avant 3
+minutes est autorisée après confirmation et porte une anomalie traçable ;
+elle n'est jamais bloquée uniquement par le délai.
+
+### Temps confirmé et pauses
+
+Seules les périodes de présence encadrées par des événements valides de début
+et de fin contribuent au temps confirmé. Une période ouverte ou un événement
+orphelin est signalé comme incomplet, sans heure inventée ; il ne retire ni
+n'invalide les durées confirmées dans les autres périodes.
+
+Dès qu'une pause réelle est enregistrée, les événements de pause priment sur
+la pause théorique : le temps hors présence est déjà exclu par les segments et
+aucune déduction planifiée supplémentaire n'est appliquée. En l'absence de
+pointage de pause, seule la partie de la pause théorique qui chevauche une
+période de présence confirmée est déduite. Un pointage partiel de pause reste
+délimité par les heures réellement enregistrées ; aucun reliquat théorique
+n'est ajouté.
+
+---
+
+## Journal — 2 novembre 2026 : pointage hors horaires et confirmations
+
+L'autorisation de pointer ne dépend pas de la plage planifiée : les arrivées et
+les départs sont enregistrables à toute heure. Les horaires continuent de
+déterminer retards, départs anticipés et durées attendues.
+
+Après une arrivée (`IN`), le premier mouvement ne peut être enregistré qu'après
+15 minutes ; une confirmation ne permet pas de contourner ce minimum. Pour les
+mouvements suivants, l'anti-doublon de 3 minutes reste en vigueur et un
+mouvement explicite dans les 15 minutes suivant le dernier événement requiert
+une confirmation.
+
+Une garde de nuit reste rattachée à sa date de début. Les périodes non fermées
+ne sont pas comptées comme temps confirmé. La pause théorique existante reste
+déduite lorsqu'aucun pointage de pause ne la remplace ; ainsi, une sortie
+temporaire 10 h–11 h pendant un horaire 08 h–16 h avec pause planifiée
+12 h 30–13 h 30 donne 6 h confirmées. Les 7 h de l'exemple s'appliquent à un
+horaire sans pause théorique.
+
+Si une garde nocturne reste ouverte après sa fin prévue, elle demeure rattachée
+à sa date de début jusqu'au prochain début d'horaire planifié. Le kiosque
+propose alors les transitions valides de cette garde. À partir du prochain
+début planifié, un nouveau pointage ouvre la journée courante ; la période
+précédente non fermée reste incomplète et n'est pas comptée.

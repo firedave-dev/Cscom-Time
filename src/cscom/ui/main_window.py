@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -30,6 +31,7 @@ from PyQt6.QtWidgets import (
 
 from cscom.constants import APP_VERSION
 from cscom.core.clock import local_now
+from cscom.core.enums import SyncStatus
 from cscom.data.database import connection, transaction
 from cscom.services.auth_service import AuthService
 from cscom.services.context import AppContext
@@ -62,7 +64,7 @@ class NavEntry:
 # Sur un écran étroit, 248 px de barre latérale, c'est le quart de la largeur
 # utile. On la resserre plutôt que de rogner sur le contenu.
 SIDEBAR_WIDE = 248
-SIDEBAR_NARROW = 196
+SIDEBAR_NARROW = 180
 NARROW_WINDOW = 1180
 
 _NAV: tuple[NavEntry, ...] = (
@@ -84,12 +86,13 @@ class MainWindow(QMainWindow):
         self.ctx = context
         self.auth = AuthService(context)
         self._pages: dict[str, int] = {}
+        self._sync_blocked = False
 
         user = context.user
         self.setWindowTitle(f"CSCOM Socoura — {user.full_name if user else ''}")
         # Le plancher tient sur un portable 1366x768, format courant au Mali.
         # En dessous, on ne comprime pas : on fait défiler (voir _scrollable).
-        self.setMinimumSize(940, 560)
+        self.setMinimumSize(760, 460)
         self._size_to_screen()
 
         root = QWidget()
@@ -282,7 +285,9 @@ class MainWindow(QMainWindow):
         """Démarre le fil de synchronisation et lui confie l'indicateur."""
         from cscom.sync.manager import SyncManager
 
-        self.sync = SyncManager(self.ctx.write, self)
+        self.sync = SyncManager(
+            self.ctx.write, self, user_token=self.ctx.api_user_token
+        )
         self.sync.stateChanged.connect(self._on_sync_state)
         self.sync.start()
 
@@ -293,6 +298,25 @@ class MainWindow(QMainWindow):
             detail=snapshot.detail or None,
         )
         self._last_sync = snapshot
+        if snapshot.status is SyncStatus.BLOCKED and not self._sync_blocked:
+            self._sync_blocked = True
+            self.stack.setEnabled(False)
+            QMessageBox.warning(
+                self,
+                "Poste non approuvé",
+                "L'API centrale a révoqué ou ne reconnaît pas ce poste. "
+                "Les données locales sont conservées, mais les opérations sont "
+                "suspendues. Contactez l'administration, puis redémarrez "
+                "l'application avec le code de réactivation.",
+            )
+        elif self._sync_blocked and snapshot.status is SyncStatus.SYNCING:
+            self._sync_blocked = False
+            self.stack.setEnabled(True)
+            QMessageBox.information(
+                self,
+                "Poste réactivé",
+                "L'API centrale a de nouveau approuvé ce poste.",
+            )
 
     def _show_sync_details(self) -> None:
         with connection() as conn:
@@ -300,14 +324,16 @@ class MainWindow(QMainWindow):
                 "SELECT count(*) FROM sync_outbox WHERE status IN ('PENDING','FAILED')"
             ).scalar()
 
+        snapshot = getattr(self, "_last_sync", None)
+        status = snapshot.status.value if snapshot else "OFFLINE"
+        detail = snapshot.detail if snapshot else "Synchronisation non encore démarrée."
         QMessageBox.information(
             self,
             "Synchronisation",
-            "La synchronisation avec la base centrale sera activée à la prochaine "
-            "étape du projet.\n\n"
+            f"État : {status}\n{detail}\n\n"
             f"Modifications en attente d'envoi : {pending}\n\n"
             "Aucune donnée n'est perdue : tout ce qui est saisi hors ligne est "
-            "conservé et sera transmis dès l'activation.",
+            "conservé et sera transmis dès que le poste pourra joindre l'API centrale.",
         )
 
     # --- Pages ---------------------------------------------------------------
@@ -384,14 +410,11 @@ class MainWindow(QMainWindow):
 
 
 def _scrollable(widget: QWidget) -> QScrollArea:
-    """Rend une page défilante plutôt que compressible.
-
-    Sans cela, sur un écran étroit, Qt réduit les tableaux et les cartes
-    jusqu'à les rendre illisibles. Avec une largeur et une hauteur planchers,
-    le contenu garde sa taille utile et l'utilisateur fait défiler — c'est le
-    comportement attendu de n'importe quelle application.
-    """
-    widget.setMinimumWidth(820)
+    """Garde les pages accessibles dans les fenêtres étroites ou peu hautes."""
+    widget.setMinimumWidth(0)
+    widget.setSizePolicy(
+        QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+    )
 
     area = QScrollArea()
     area.setWidget(widget)

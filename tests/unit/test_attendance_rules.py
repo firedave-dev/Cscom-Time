@@ -46,6 +46,10 @@ def departure(hour: int, minute: int = 0) -> PunchEvent:
     return PunchEvent(PunchType.OUT, at(hour, minute))
 
 
+def event(kind: PunchType, hour: int, minute: int = 0) -> PunchEvent:
+    return PunchEvent(kind, at(hour, minute))
+
+
 # --- Retard (H4, H5) ----------------------------------------------------------
 
 def test_on_time_arrival_has_no_late_minutes() -> None:
@@ -98,7 +102,9 @@ def test_first_scan_of_the_day_is_an_arrival() -> None:
 
 
 def test_scan_after_an_arrival_is_a_departure() -> None:
-    decision = decide_punch(at(16, 5), ADMIN, [arrival(7, 55)])
+    decision = decide_punch(
+        at(16, 5), ADMIN, [arrival(7, 55)], requested_type=PunchType.OUT
+    )
     assert decision.accepted
     assert decision.event_type is PunchType.OUT
 
@@ -106,31 +112,128 @@ def test_scan_after_an_arrival_is_a_departure() -> None:
 def test_returning_after_leaving_records_a_new_arrival() -> None:
     """Sortir puis revenir doit rester possible."""
     events = [arrival(7, 55), departure(12, 0)]
-    decision = decide_punch(at(14, 0), ADMIN, events)
+    decision = decide_punch(at(14, 0), ADMIN, events, requested_type=PunchType.IN)
     assert decision.accepted
     assert decision.event_type is PunchType.IN
 
 
-def test_double_scan_within_three_minutes_is_ignored(  # H10
-) -> None:
-    decision = decide_punch(at(7, 57), ADMIN, [arrival(7, 55)])
+def test_first_followup_scan_before_fifteen_minutes_does_not_change_state() -> None:
+    decision = decide_punch(at(8, 5), ADMIN, [arrival(8, 0)])
     assert not decision.accepted
-    assert decision.anomaly is AnomalyCode.DUPLICATE
-    assert "07:55" in decision.detail
+    assert decision.anomaly is None
+    assert "min" in decision.detail
 
 
-def test_scan_just_after_the_duplicate_window_is_accepted() -> None:
-    decision = decide_punch(at(7, 59), ADMIN, [arrival(7, 55)])
+def test_first_followup_scan_is_available_after_fifteen_minutes() -> None:
+    decision = decide_punch(at(8, 10), ADMIN, [arrival(7, 55)])
+    assert not decision.accepted
+    assert decision.available_types == (
+        PunchType.BREAK_OUT,
+        PunchType.TEMP_OUT,
+        PunchType.OUT,
+    )
+
+    departure_decision = decide_punch(
+        at(8, 10), ADMIN, [arrival(7, 55)], requested_type=PunchType.OUT
+    )
+    assert departure_decision.accepted
+    assert departure_decision.event_type is PunchType.OUT
+
+
+def test_urgent_exit_cannot_override_the_fifteen_minute_minimum() -> None:
+    decision = decide_punch(
+        at(8, 2),
+        ADMIN,
+        [arrival(8, 0)],
+        requested_type=PunchType.OUT,
+        confirmation=True,
+    )
+    assert not decision.accepted
+    assert decision.anomaly is None
+    assert decision.event_type is PunchType.OUT
+
+
+def test_later_movements_keep_the_three_minute_confirmation_rule() -> None:
+    events = [arrival(8, 0), event(PunchType.BREAK_OUT, 12, 0)]
+    decision = decide_punch(
+        at(12, 2), ADMIN, events, requested_type=PunchType.BREAK_IN
+    )
+    assert not decision.accepted
+    assert decision.requires_confirmation
+    confirmed = decide_punch(
+        at(12, 2),
+        ADMIN,
+        events,
+        requested_type=PunchType.BREAK_IN,
+        confirmation=True,
+    )
+    assert confirmed.accepted
+    assert confirmed.event_type is PunchType.BREAK_IN
+
+
+def test_later_movements_between_three_and_fifteen_minutes_require_confirmation() -> None:
+    events = [arrival(8, 0), event(PunchType.TEMP_OUT, 10, 0)]
+    decision = decide_punch(
+        at(10, 10), ADMIN, events, requested_type=PunchType.RETURN
+    )
+    assert not decision.accepted
+    assert decision.requires_confirmation
+    confirmed = decide_punch(
+        at(10, 10),
+        ADMIN,
+        events,
+        requested_type=PunchType.RETURN,
+        confirmation=True,
+    )
+    assert confirmed.accepted
+
+
+def test_urgent_exit_after_twenty_minutes_is_an_explicit_allowed_transition() -> None:
+    decision = decide_punch(
+        at(8, 20), ADMIN, [arrival(8, 0)], requested_type=PunchType.OUT
+    )
     assert decision.accepted
     assert decision.event_type is PunchType.OUT
 
 
-def test_punch_outside_opening_hours_is_refused(  # H11
-) -> None:
+def test_scan_outside_the_old_window_is_still_accepted() -> None:
     decision = decide_punch(at(4, 30), ADMIN, [])
+    assert decision.accepted
+    assert decision.event_type is PunchType.IN
+
+
+def test_arrival_at_five_thirty_is_accepted() -> None:
+    decision = decide_punch(at(5, 30), ADMIN, [])
+    assert decision.accepted
+    assert decision.event_type is PunchType.IN
+
+
+def test_arrival_at_seven_is_accepted() -> None:
+    decision = decide_punch(at(7, 0), ADMIN, [])
+    assert decision.accepted
+    assert decision.event_type is PunchType.IN
+
+
+def test_late_afternoon_arrival_is_accepted_even_when_absent_by_schedule() -> None:
+    decision = decide_punch(at(13, 45), ADMIN, [])
+    assert decision.accepted
+    assert decision.event_type is PunchType.IN
+    assert decision.late_minutes == 345
+
+
+def test_unselected_followup_scan_returns_only_legal_movements() -> None:
+    events = [arrival(8, 0), event(PunchType.TEMP_OUT, 10, 0)]
+    decision = decide_punch(at(10, 45), ADMIN, events)
     assert not decision.accepted
-    assert decision.anomaly is AnomalyCode.OUT_OF_RANGE
-    assert "05h00" in decision.detail
+    assert decision.available_types == (PunchType.RETURN,)
+
+
+def test_scan_just_after_the_duplicate_window_is_accepted() -> None:
+    decision = decide_punch(
+        at(8, 10), ADMIN, [arrival(7, 55)], requested_type=PunchType.OUT
+    )
+    assert decision.accepted
+    assert decision.event_type is PunchType.OUT
 
 
 def test_late_arrival_is_accepted_and_announced() -> None:
@@ -151,10 +254,96 @@ def test_very_late_arrival_is_still_recorded() -> None:
 
 def test_departure_shortly_after_arrival_is_flagged() -> None:
     """Presque toujours une erreur de manipulation : enregistré, mais signalé."""
-    decision = decide_punch(at(8, 30), ADMIN, [arrival(8, 0)])
+    decision = decide_punch(
+        at(8, 45), ADMIN, [arrival(8, 0)], requested_type=PunchType.OUT
+    )
     assert decision.accepted
     assert decision.event_type is PunchType.OUT
     assert decision.anomaly is AnomalyCode.SHORT_DAY
+
+
+def test_short_day_uses_confirmed_time_not_time_away_from_the_centre() -> None:
+    events = [
+        arrival(8, 0),
+        event(PunchType.TEMP_OUT, 8, 20),
+        event(PunchType.RETURN, 8, 30),
+    ]
+    decision = decide_punch(
+        at(9, 0), ADMIN, events, requested_type=PunchType.OUT
+    )
+    assert decision.accepted
+    assert decision.anomaly is AnomalyCode.SHORT_DAY
+    assert "50 min" in decision.detail
+
+
+def test_explicit_urgent_exit_under_fifteen_minutes_is_always_refused() -> None:
+    decision = decide_punch(
+        at(8, 2),
+        ADMIN,
+        [arrival(8, 0)],
+        requested_type=PunchType.OUT,
+    )
+    assert not decision.accepted
+    assert decision.event_type is PunchType.OUT
+    assert not decision.requires_confirmation
+    assert decision.anomaly is None
+
+    confirmed = decide_punch(
+        at(8, 2),
+        ADMIN,
+        [arrival(8, 0)],
+        requested_type=PunchType.OUT,
+        confirmation=True,
+    )
+    assert not confirmed.accepted
+
+
+def test_explicit_movement_before_fifteen_minutes_cannot_be_confirmed() -> None:
+    decision = decide_punch(
+        at(8, 10),
+        ADMIN,
+        [arrival(8, 0)],
+        requested_type=PunchType.TEMP_OUT,
+    )
+    assert not decision.accepted
+    assert not decision.requires_confirmation
+
+    confirmed = decide_punch(
+        at(8, 10),
+        ADMIN,
+        [arrival(8, 0)],
+        requested_type=PunchType.TEMP_OUT,
+        confirmation=True,
+    )
+    assert not confirmed.accepted
+
+
+def test_same_movement_remains_a_duplicate_even_when_explicit() -> None:
+    decision = decide_punch(
+        at(8, 1),
+        ADMIN,
+        [arrival(8, 0)],
+        requested_type=PunchType.IN,
+    )
+    assert not decision.accepted
+    assert decision.anomaly is AnomalyCode.DUPLICATE
+
+
+def test_allowed_movements_follow_the_explicit_state_machine() -> None:
+    from cscom.core.rules.attendance_rules import allowed_next_types
+
+    assert allowed_next_types([]) == (PunchType.IN,)
+    assert allowed_next_types([arrival(8, 0)]) == (
+        PunchType.BREAK_OUT,
+        PunchType.TEMP_OUT,
+        PunchType.OUT,
+    )
+    assert allowed_next_types(
+        [arrival(8, 0), event(PunchType.BREAK_OUT, 10, 0)]
+    ) == (PunchType.BREAK_IN,)
+    assert allowed_next_types(
+        [arrival(8, 0), departure(12, 0)]
+    ) == (PunchType.IN,)
 
 
 def test_invalidated_events_are_ignored_when_deciding() -> None:
@@ -174,6 +363,74 @@ def test_normal_day_deducts_the_lunch_break() -> None:
     assert summary.expected_minutes == 420
     assert summary.late_minutes == 0
     assert summary.overtime_minutes == 10
+
+
+def test_multiple_recorded_breaks_are_not_deducted_again_as_planned_break() -> None:
+    events = [
+        arrival(7, 45),
+        event(PunchType.BREAK_OUT, 10, 0),
+        event(PunchType.BREAK_IN, 10, 30),
+        event(PunchType.TEMP_OUT, 12, 0),
+        event(PunchType.RETURN, 13, 0),
+        departure(16, 15),
+    ]
+    summary = summarise_day(DAY, ADMIN, events)
+    assert summary.worked_minutes == 420
+    assert summary.incomplete_periods == 0
+
+
+def test_temporary_exit_counts_only_present_time_when_no_planned_break_exists() -> None:
+    no_break = DaySchedule(is_working_day=True, start=time(8, 0), end=time(16, 0))
+    summary = summarise_day(
+        DAY,
+        no_break,
+        [
+            arrival(8, 0),
+            event(PunchType.TEMP_OUT, 10, 0),
+            event(PunchType.RETURN, 11, 0),
+            departure(16, 0),
+        ],
+    )
+    assert summary.worked_minutes == 420
+
+
+def test_completed_period_remains_counted_when_later_period_is_incomplete() -> None:
+    events = [
+        arrival(7, 45),
+        departure(10, 0),
+        arrival(13, 0),
+    ]
+    summary = summarise_day(DAY, ADMIN, events)
+    assert summary.worked_minutes == 135
+    assert summary.incomplete_periods == 1
+    assert summary.status is DayStatus.INCOMPLETE
+    assert summary.anomaly == "Période de présence incomplète"
+
+
+def test_reentry_after_final_departure_preserves_both_completed_periods() -> None:
+    events = [
+        arrival(7, 45),
+        departure(10, 0),
+        arrival(13, 0),
+        departure(16, 0),
+    ]
+    summary = summarise_day(DAY, ADMIN, events)
+    # 135 min avant le départ, puis 180 min moins les 30 min de pause
+    # théorique qui chevauchent la seconde période.
+    assert summary.worked_minutes == 285
+    assert summary.incomplete_periods == 0
+    assert summary.status is DayStatus.PRESENT
+
+
+def test_explicit_break_events_replace_the_scheduled_break_deduction() -> None:
+    events = [
+        arrival(8, 0),
+        event(PunchType.BREAK_OUT, 12, 0),
+        event(PunchType.BREAK_IN, 12, 30),
+        departure(16, 0),
+    ]
+    summary = summarise_day(DAY, ADMIN, events)
+    assert summary.worked_minutes == 450
 
 
 def test_break_is_not_deducted_from_someone_who_left_before_it() -> None:

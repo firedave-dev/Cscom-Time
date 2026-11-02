@@ -61,6 +61,8 @@ class SyncReport:
             parts.append(f"{self.pulled} reçu(s)")
         if self.conflicts:
             parts.append(f"{self.conflicts} conflit(s)")
+        if self.failures:
+            parts.append(f"{self.failures} écriture(s) refusée(s)")
         if self.errors:
             parts.append(f"{len(self.errors)} erreur(s)")
         return " · ".join(parts) or "Rien à synchroniser."
@@ -109,6 +111,17 @@ class SyncEngine:
         except Exception as exc:
             report.errors.append(f"envoi : {exc}")
             report.failures += 1
+        return report
+
+    def pull_only(self, conn: Connection) -> SyncReport:
+        """Receive central changes without a user session; never flush the outbox."""
+        report = SyncReport()
+        for table in SYNC_ORDER:
+            try:
+                self._pull_table(conn, table, report)
+            except Exception as exc:
+                report.errors.append(f"{table} (réception) : {exc}")
+                report.failures += 1
         return report
 
     # --- Tirage --------------------------------------------------------------

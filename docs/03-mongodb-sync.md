@@ -1,8 +1,44 @@
-# MongoDB & stratégie de synchronisation (proposition v1)
+# MongoDB & stratégie de synchronisation
 
 ---
 
-## 1. Avertissement de sécurité préalable — à trancher (Q-S1)
+> **État actuel — architecture API centrale.** La proposition historique ci-dessous
+> (connexion MongoDB directe depuis les postes) est obsolète. Le client CSCOM Time
+> synchronise désormais toutes les données par l'API FastAPI (`cscom.api`) et
+> n'utilise plus l'URI MongoDB. Configurez `CSCOM_MONGO_URI` uniquement sur le
+> serveur API, et `CSCOM_API_ADMIN_TOKEN` pour ses routes d'administration.
+> Publiez le service uniquement derrière HTTPS ; Uvicorn écoute sur `127.0.0.1`
+> par défaut (`python -m cscom.api`). Les dépendances serveur se trouvent dans
+> `requirements-api.txt`.
+>
+> L'activation attribue un jeton aléatoire par poste ; seul son condensat est
+> conservé dans MongoDB. Les postes enregistrent localement hors ligne sans
+> limite de durée. Une révocation est appliquée au prochain contact API ; le
+> client suspend alors les opérations et demande une réactivation par code.
+> Les codes émis par `tools/seed_mongo.py` sont eux aussi conservés sous forme
+> de condensat.
+>
+> Chaque écriture synchronisée exige aussi une session utilisateur centrale,
+> créée après vérification du mot de passe, liée au poste et expirant après
+> 12 heures d'inactivité (renouvelée pendant l'activité).
+> Le serveur relit le compte et son rôle courant à chaque écriture ; il ne déduit
+> jamais un rôle du type de poste. Les pointages ordinaires requièrent
+> `punch.execute`, tandis que les corrections manuelles ou de remplacement
+> requièrent aussi `attendance.correct`. Les sessions ne stockent que le
+> condensat du jeton et deviennent invalides si le mot de passe change, si le
+> compte est désactivé, si elles expirent ou si elles sont explicitement
+> révoquées. Le jeton d'administration de l'API reste distinct du jeton de poste.
+>
+> Sans session utilisateur valide, les écritures restent dans l'outbox locale :
+> l'application conserve son fonctionnement hors ligne et peut continuer à tirer
+> les données centrales sans envoyer de modifications. Chaque enregistrement
+> portant un auteur synchronise avec une session liée à cet auteur, afin qu'un
+> changement d'utilisateur n'élève pas ses droits.
+>
+> Les anciens paragraphes décrivent les choix et le schéma historique ; ne
+> suivez pas leurs instructions de connexion directe à MongoDB pour un client.
+
+## 1. Proposition historique — ne pas appliquer aux postes actuels
 
 L'app se connecte **directement** à MongoDB Atlas depuis le poste client.
 Cela implique que **l'URI de connexion (login + mot de passe) est présente dans
@@ -18,9 +54,10 @@ Trois options :
 | **B. Mongo direct + activation par poste + chiffrement applicatif des champs sensibles** | Moyenne | Moyen | Atlas M0 gratuit |
 | **C. API HTTPS intermédiaire (FastAPI) + JWT par poste** | Bonne | +3-4 jours | VPS ~5 €/mois |
 
-**Ma recommandation : B maintenant, architecture prête pour C plus tard.**
-Le module `sync/mongo_client.py` est isolé derrière une interface `SyncBackend`, donc
-passer de B à C ne touchera aucun autre fichier.
+**Décision historique : B.** Elle a depuis été remplacée par l'API centrale
+(option C) décrite dans l'encadré d'état actuel ci-dessus. Les instructions et
+recommandations de cette section sont conservées uniquement pour comprendre
+les décisions et les installations antérieures.
 
 En option B :
 - utilisateur Atlas avec rôle custom : `find` + `insert` + `update` sur les collections

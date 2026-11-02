@@ -143,6 +143,31 @@ def test_pending_writes_are_pushed(synced) -> None:
     assert employee_uuid in backend.store.get("employees", {})
 
 
+def test_pull_only_never_marks_local_outbox_entries_as_sent(synced) -> None:
+    _context, backend, engine, _employee_uuid = synced
+    with connection() as conn:
+        before = conn.execute(
+            select(schema.sync_outbox.c.id).where(
+                schema.sync_outbox.c.status == OutboxStatus.PENDING.value
+            )
+        ).all()
+
+    with transaction() as conn:
+        report = engine.pull_only(conn)
+
+    with connection() as conn:
+        after = conn.execute(
+            select(schema.sync_outbox.c.id).where(
+                schema.sync_outbox.c.status == OutboxStatus.PENDING.value
+            )
+        ).all()
+
+    assert before
+    assert backend.push_calls == 0
+    assert report.pushed == 0
+    assert after == before
+
+
 def test_outbox_is_emptied_after_a_successful_cycle(synced) -> None:
     context, backend, engine, _ = synced
 

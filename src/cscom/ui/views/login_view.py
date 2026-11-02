@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
+import requests
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtWidgets import (
@@ -16,10 +19,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from cscom.config.secrets import get_store
 from cscom.constants import APP_VERSION, ORG_HEADER_LINES
+from cscom.core.enums import Role
 from cscom.data.database import transaction
 from cscom.services.auth_service import AuthService
 from cscom.services.context import AppContext, CurrentUser
+from cscom.sync.api_backend import ApiBackend, ApiError
 from cscom.ui.widgets.common import Card, emblem_pixmap, ghost_button, primary_button
 
 
@@ -38,7 +44,7 @@ class LoginDialog(QDialog):
         self.user: CurrentUser | None = None
 
         self.setWindowTitle("Connexion — CSCOM Socoura")
-        self.setMinimumSize(880, 560)
+        self.setMinimumSize(680, 460)
         self.setObjectName("Root")
 
         root = QHBoxLayout(self)
@@ -180,6 +186,8 @@ class LoginDialog(QDialog):
         try:
             with transaction() as conn:
                 result = self.auth.sign_in(conn, username, password)
+            if result.ok and result.user:
+                self.user = self._authenticate_centrally(username, password, result.user)
         finally:
             self.submit.setEnabled(True)
             self.submit.setText("Se connecter")
@@ -190,8 +198,61 @@ class LoginDialog(QDialog):
             self.password.setFocus()
             return
 
-        self.user = result.user
         self.accept()
+
+    def _authenticate_centrally(
+        self, username: str, password: str, user: CurrentUser
+    ) -> CurrentUser:
+        store = get_store()
+        api_url = store.api_url()
+        device_token = store.device_token()
+        if not api_url or not device_token:
+            return user
+        cached_token = store.api_user_token(api_url, user.uuid)
+        self.ctx.api_user_token = cached_token
+
+        backend: ApiBackend | None = None
+        try:
+            backend = ApiBackend(api_url, device_token, user_token=cached_token)
+            identity = backend.authenticate_user(username, password)
+        except ApiError as error:
+            if error.status_code in (401, 403):
+                store.set_api_user_token(api_url, user.uuid, None)
+                self.ctx.api_user_token = None
+            return user
+        except (OSError, requests.RequestException, ValueError):
+            return user
+        finally:
+            if backend is not None:
+                backend.close()
+
+        if identity.get("user_uuid") != user.uuid:
+            store.set_api_user_token(api_url, user.uuid, None)
+            self.ctx.api_user_token = None
+            return user
+
+        try:
+            central_role = Role(identity["role"])
+        except (KeyError, ValueError):
+            store.set_api_user_token(api_url, user.uuid, None)
+            self.ctx.api_user_token = None
+            return user
+
+        updated_user = replace(
+            user,
+            role=central_role,
+            full_name=str(identity.get("full_name") or user.full_name),
+            must_change_password=bool(
+                identity.get("must_change_password", user.must_change_password)
+            ),
+        )
+        store.set_api_user_token(
+            api_url, user.uuid, backend.user_token if backend else None
+        )
+        self.ctx.api_user_token = backend.user_token if backend else None
+        if self.ctx.session_uuid:
+            self.ctx.sign_in(updated_user, self.ctx.session_uuid)
+        return updated_user
 
     def _show_error(self, message: str) -> None:
         self.error.setText(message)

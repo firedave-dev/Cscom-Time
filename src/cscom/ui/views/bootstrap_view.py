@@ -32,7 +32,7 @@ from cscom.core.clock import local_now
 from cscom.core.enums import DeviceType
 from cscom.data.database import transaction
 from cscom.services.bootstrap_service import BootstrapResult, BootstrapService
-from cscom.services.context import AppContext, DeviceInfo, save_device
+from cscom.services.context import AppContext, save_device
 from cscom.ui.widgets.common import (
     Card,
     emblem_pixmap,
@@ -141,11 +141,10 @@ class BootstrapDialog(QDialog):
         note.setWordWrap(True)
         body.addWidget(note)
 
-        body.addWidget(self._label("Adresse de la base centrale"))
-        self.mongo_uri = QLineEdit()
-        self.mongo_uri.setEchoMode(QLineEdit.EchoMode.Password)
-        self.mongo_uri.setPlaceholderText("mongodb+srv://…")
-        body.addWidget(self.mongo_uri)
+        body.addWidget(self._label("Adresse de l'API centrale"))
+        self.api_url = QLineEdit()
+        self.api_url.setPlaceholderText("https://api.centre.example")
+        body.addWidget(self.api_url)
 
         body.addWidget(self._label("Code d'activation du poste"))
         self.activation_code = QLineEdit()
@@ -171,20 +170,20 @@ class BootstrapDialog(QDialog):
     def _run_install(self) -> None:
         name = self.device_name.text().strip() or self.ctx.device.name
         device_type = _DEVICE_CHOICES[self.device_type.currentIndex()][1]
-        uri = self.mongo_uri.text().strip()
+        api_url = self.api_url.text().strip()
         code = self.activation_code.text().strip()
 
         self.error.setVisible(False)
 
-        if paths.is_frozen() and not (uri and code):
+        if paths.is_frozen() and not (api_url and code):
             self.error.setText(
-                "L'adresse de la base centrale et le code d'activation sont "
+                "L'adresse de l'API centrale et le code d'activation sont "
                 "obligatoires. Demandez-les au développeur du centre."
             )
             self.error.setVisible(True)
             return
 
-        if bool(uri) != bool(code):
+        if bool(api_url) != bool(code):
             self.error.setText(
                 "L'adresse et le code d'activation vont ensemble : "
                 "renseignez les deux, ou aucun des deux."
@@ -198,10 +197,10 @@ class BootstrapDialog(QDialog):
 
         try:
             with transaction() as conn:
-                if uri:
+                if api_url:
                     result = self.service.initialise_from_central(
                         conn,
-                        uri=uri,
+                        api_url=api_url,
                         activation_code=code,
                         device_name=name,
                         device_type=device_type,
@@ -217,16 +216,10 @@ class BootstrapDialog(QDialog):
             self.error.setVisible(True)
             return
 
-        # L'identité du poste n'est écrite sur disque qu'une fois la base
-        # réellement initialisée : sinon un échec laisserait un poste « déclaré »
-        # mais sans données.
-        self.ctx.device = DeviceInfo(
-            uuid=self.ctx.device.uuid,
-            name=name,
-            device_type=device_type,
-            hostname=self.ctx.device.hostname,
-            activated=True,
-        )
+        if not api_url:
+            self.ctx.device.name = name
+            self.ctx.device.device_type = device_type
+            self.ctx.device.activated = True
         save_device(paths.config_path(), self.ctx.device)
 
         self.result_data = result
@@ -237,6 +230,21 @@ class BootstrapDialog(QDialog):
     def _show_credentials(self, result: BootstrapResult) -> None:
         self._clear_layout()
         self.setMinimumWidth(680)
+
+        if not result.accounts:
+            title = QLabel("Poste relié à l'API centrale")
+            title.setObjectName("PageTitle")
+            self._layout.addWidget(title)
+
+            message = QLabel(result.message)
+            message.setWordWrap(True)
+            self._layout.addWidget(message)
+
+            buttons = QHBoxLayout()
+            buttons.addStretch()
+            buttons.addWidget(primary_button("Continuer", self.accept))
+            self._layout.addLayout(buttons)
+            return
 
         title = QLabel("Installation terminée")
         title.setObjectName("PageTitle")

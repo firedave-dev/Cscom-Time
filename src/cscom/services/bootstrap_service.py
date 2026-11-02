@@ -2,10 +2,9 @@
 
 Deux chemins possibles :
 
-**Activation en ligne** (nominal, décrit dans docs/03-mongodb-sync.md §4) — le
-poste exige une connexion internet au tout premier lancement, se déclare auprès
-de MongoDB avec un code d'activation, et récupère les trois comptes de base.
-Ce chemin est livré au Lot 6, avec la couche de synchronisation.
+**Activation en ligne** — le poste se déclare auprès de l'API centrale avec un
+code d'activation et récupère les comptes du centre. Le jeton MongoDB reste sur
+le serveur API.
 
 **Initialisation locale** (ce module) — crée les trois comptes directement dans
 la base du poste, avec des mots de passe provisoires affichés une seule fois.
@@ -22,12 +21,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 
+from sqlalchemy import update
 from sqlalchemy.engine import Connection
 
 from cscom.constants import APP_VERSION
 from cscom.core.clock import utc_iso
 from cscom.core.enums import AuditCategory, DeviceType, Role, Severity
 from cscom.core.security.passwords import generate_temporary_password, hash_password
+from cscom.data import schema
 from cscom.data.repositories.audit_repo import AuditEntry, AuditRepository
 from cscom.data.repositories.user_repo import DeviceRepository, UserRepository
 from cscom.data.seed import role_default_username, seed_all
@@ -110,7 +111,7 @@ class BootstrapService:
         self,
         conn: Connection,
         *,
-        uri: str,
+        api_url: str,
         activation_code: str,
         device_name: str,
         device_type: DeviceType,
@@ -122,30 +123,24 @@ class BootstrapService:
         partagent donc les mêmes identifiants, et l'agent n'a rien à noter au
         premier lancement.
         """
-        from cscom.config.secrets import get_store
-        from cscom.sync.backend import MongoBackend
+        from cscom.config.secrets import MONGO_URI, get_store
+        from cscom.sync.api_backend import ApiBackend
         from cscom.sync.engine import SyncEngine
 
-        if self.is_initialised(conn):
-            return BootstrapResult(
-                performed=False, accounts=(), seeded={},
-                message="Ce poste est déjà initialisé.",
-            )
-
-        backend = MongoBackend(uri)
+        already_initialised = self.is_initialised(conn)
+        store = get_store()
+        backend = ApiBackend(api_url)
         try:
             if not backend.ping():
                 raise ConnectionError(
-                    "La base centrale ne répond pas. Vérifiez la connexion "
+                    "L'API centrale ne répond pas. Vérifiez la connexion "
                     "internet et l'adresse saisie."
                 )
 
             claimed = backend.claim_activation(
                 activation_code,
                 {
-                    "_id": self.ctx.device.uuid,
-                    "name": device_name,
-                    "deviceType": device_type.value,
+                    "expectedDeviceId": None,
                     "hostname": self.ctx.device.hostname,
                     "appVersion": APP_VERSION,
                 },
@@ -153,7 +148,50 @@ class BootstrapService:
             if claimed is None:
                 raise ValueError(
                     "Code d'activation invalide ou déjà utilisé. "
-                    "Demandez-en un nouveau au développeur."
+                    "Demandez un nouveau code à l'administration."
+                )
+
+            canonical_uuid = claimed["_id"]
+            canonical_name = claimed["name"]
+            canonical_type = DeviceType(claimed["deviceType"])
+            previous_uuid = self.ctx.device.uuid
+            if already_initialised and canonical_uuid != previous_uuid:
+                self._rebind_local_device_id(conn, previous_uuid, canonical_uuid)
+            self.ctx.bind_device_uuid(canonical_uuid)
+            self.ctx.device.name = canonical_name
+            self.ctx.device.device_type = canonical_type
+            self.ctx.device.activated = True
+            self.users = UserRepository(self.ctx.write)
+            self.devices = DeviceRepository(self.ctx.write)
+            self.audit = AuditRepository(self.ctx.write)
+
+            if already_initialised:
+                if self.devices.exists(conn, canonical_uuid):
+                    self.devices.update(
+                        conn,
+                        canonical_uuid,
+                        {
+                            "name": canonical_name,
+                            "device_type": canonical_type.value,
+                            "hostname": self.ctx.device.hostname,
+                            "os_info": self._os_info(),
+                            "app_version": APP_VERSION,
+                            "activated_at": utc_iso(),
+                            "activation_code": None,
+                            "is_active": True,
+                            "last_seen_at": utc_iso(),
+                        },
+                    )
+                else:
+                    self._register_device(conn, canonical_name, canonical_type)
+                store.set_api_url(api_url)
+                store.set_device_token(backend.token)
+                store.delete(MONGO_URI)
+                return BootstrapResult(
+                    performed=True,
+                    accounts=(),
+                    seeded={},
+                    message="Poste relié à l'API centrale.",
                 )
 
             # Référentiels d'abord : sans eux, les employés reçus n'auraient
@@ -161,13 +199,14 @@ class BootstrapService:
             seeded = seed_all(conn, year=date.today().year)
             self._register_device(conn, device_name, device_type)
 
-            report = SyncEngine(backend, self.ctx.write).run_cycle(conn)
+            report = SyncEngine(backend, self.ctx.write).pull_only(conn)
         finally:
             backend.close()
 
-        # L'adresse n'est enregistrée qu'une fois l'activation réussie : sinon
-        # un poste refusé garderait une adresse qu'il n'a pas le droit d'utiliser.
-        get_store().set_mongo_uri(uri)
+        store = get_store()
+        store.set_api_url(api_url)
+        store.set_device_token(backend.token)
+        store.delete(MONGO_URI)
 
         accounts = ()
         if not self.users.count(conn):
@@ -203,9 +242,29 @@ class BootstrapService:
             ),
         )
 
-    def _register_device(self, conn: Connection, name: str, device_type: DeviceType) -> None:
-        import platform
+    def _rebind_local_device_id(
+        self, conn: Connection, previous_uuid: str, canonical_uuid: str
+    ) -> None:
+        """Relie l'identité héritée au poste Mongo sans réécrire l'historique."""
+        if self.devices.exists(conn, canonical_uuid):
+            raise ValueError("L'identifiant central existe déjà dans cette base locale.")
 
+        conn.execute(
+            update(schema.devices)
+            .where(schema.devices.c.uuid == previous_uuid)
+            .values(uuid=canonical_uuid)
+        )
+        conn.execute(
+            update(schema.sync_outbox)
+            .where(
+                (schema.sync_outbox.c.entity_table == "devices")
+                & (schema.sync_outbox.c.entity_uuid == previous_uuid)
+                & (schema.sync_outbox.c.status.in_(("PENDING", "FAILED", "IN_FLIGHT")))
+            )
+            .values(entity_uuid=canonical_uuid)
+        )
+
+    def _register_device(self, conn: Connection, name: str, device_type: DeviceType) -> None:
         self.devices.create(
             conn,
             {
@@ -213,7 +272,7 @@ class BootstrapService:
                 "name": name,
                 "device_type": device_type.value,
                 "hostname": self.ctx.device.hostname,
-                "os_info": f"{platform.system()} {platform.release()}",
+                "os_info": self._os_info(),
                 "app_version": APP_VERSION,
                 "activated_at": utc_iso(),
                 "activation_code": None,
@@ -221,6 +280,12 @@ class BootstrapService:
                 "last_seen_at": utc_iso(),
             },
         )
+
+    @staticmethod
+    def _os_info() -> str:
+        import platform
+
+        return f"{platform.system()} {platform.release()}"
 
     def _create_system_accounts(self, conn: Connection) -> tuple[ProvisionedAccount, ...]:
         created: list[ProvisionedAccount] = []

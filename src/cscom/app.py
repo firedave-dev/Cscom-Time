@@ -19,6 +19,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from cscom.config import paths, single_instance
+from cscom.config.secrets import get_store
 from cscom.constants import APP_NAME, APP_PUBLISHER, APP_VERSION
 from cscom.data.database import check_integrity, get_engine, prune_backups
 from cscom.data.migrator import upgrade_to_head
@@ -135,7 +136,15 @@ def run() -> int:
 
     splash.finish()
 
-    if not initialised:
+    secrets = get_store()
+    migration_to_api = (
+        not secrets.device_token()
+        and (paths.is_frozen() or secrets.api_url() or secrets.mongo_uri())
+    )
+    reactivate_device = _device_requires_activation(
+        secrets.api_url(), secrets.device_token(), context.device.uuid
+    )
+    if not initialised or migration_to_api or reactivate_device:
         setup = BootstrapDialog(context)
         if not setup.exec():
             return 0
@@ -177,3 +186,29 @@ def _window_for(context: AppContext):
     if is_kiosk_device or is_punch_account:
         return KioskWindow(context)
     return MainWindow(context)
+
+
+def _device_requires_activation(
+    api_url: str | None,
+    token: str | None,
+    device_uuid: str,
+) -> bool:
+    """Affiche le bootstrap si l'API confirme que le poste n'est plus approuvé.
+
+    Une indisponibilité réseau n'empêche pas le fonctionnement hors ligne :
+    seule une réponse centrale explicite déclenche la réactivation.
+    """
+    if not api_url or not token:
+        return False
+
+    from requests import RequestException
+
+    from cscom.sync.api_backend import ApiBackend
+
+    backend = ApiBackend(api_url, token)
+    try:
+        return backend.device_status(device_uuid) != "APPROVED"
+    except (OSError, RequestException):
+        return False
+    finally:
+        backend.close()

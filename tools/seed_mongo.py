@@ -4,6 +4,9 @@
 
 Options, pour revenir sur une base déjà préparée :
 
+    --ajouter-poste    ouvre un menu pour ajouter un ou plusieurs postes ADMIN
+                       ou KIOSK sans modifier les postes existants ;
+    --gerer-postes     liste, révoque ou réactive un poste sélectionné par son ID ;
     --codes            réémet des codes d'activation neufs. Un code ne sert
                        qu'une fois : après une installation, il faut en
                        redemander un pour réinstaller le poste.
@@ -54,6 +57,7 @@ for stream in (sys.stdout, sys.stderr):
 
 from cscom.constants import APP_VERSION, ORG_HEADER_LINES, TIMEZONE  # noqa: E402
 from cscom.core.enums import Role  # noqa: E402
+from cscom.core.security.activation import secret_digest  # noqa: E402
 from cscom.core.security.passwords import hash_password  # noqa: E402
 from cscom.sync.backend import ORG_DOCUMENT_ID, SYNC_ORDER  # noqa: E402
 
@@ -187,7 +191,13 @@ def create_indexes(db) -> int:
             ([("occurred_at", DESCENDING)], {}),
             ([("category", ASCENDING), ("severity", ASCENDING), ("occurred_at", DESCENDING)], {}),
         ],
-        "devices": [([("activationCode", ASCENDING)], {"sparse": True})],
+        "devices": [
+            ([("activationCode", ASCENDING)], {"sparse": True}),
+            (
+                [("activationCodeHash", ASCENDING)],
+                {"unique": True, "sparse": True},
+            ),
+        ],
     }
 
     skipped: list[str] = []
@@ -299,13 +309,127 @@ def create_devices(db) -> list[tuple[str, str, str]]:
                 "name": name,
                 "deviceType": kind,
                 "status": "PENDING",
-                "activationCode": code,
+                "activationCodeHash": secret_digest(code),
                 "createdAt": datetime.now(UTC),
                 "serverUpdatedAt": datetime.now(UTC),
             }
         )
         issued.append((name, kind, code))
     return issued
+
+
+def ensure_unique_activation_code_index(db) -> None:
+    """Garantit l'unicité des codes, y compris pour deux ajouts concurrents."""
+    from pymongo import ASCENDING
+
+    db["devices"].create_index(
+        [("activationCodeHash", ASCENDING)],
+        unique=True,
+        sparse=True,
+        name="ux_devices_activation_code_hash",
+    )
+
+
+def create_device(
+    db,
+    name: str,
+    kind: str,
+    *,
+    code_factory=activation_code,
+    max_code_attempts: int = 10,
+) -> tuple[str, str, str]:
+    """Ajoute un poste sans rechercher ni modifier les postes déjà enregistrés."""
+    name = name.strip()
+    kind = kind.strip().upper()
+    if not name:
+        raise ValueError("Le nom du poste ne peut pas être vide.")
+    if kind not in {"ADMIN", "KIOSK"}:
+        raise ValueError("Le type doit être ADMIN ou KIOSK.")
+    if max_code_attempts < 1:
+        raise ValueError("max_code_attempts doit être supérieur à zéro.")
+
+    from pymongo.errors import DuplicateKeyError
+
+    devices = db["devices"]
+    for _attempt in range(max_code_attempts):
+        code = code_factory()
+        if (
+            devices.find_one({"activationCodeHash": secret_digest(code)}) is not None
+            or devices.find_one({"activationCode": code}) is not None
+        ):
+            continue
+
+        document = {
+            "_id": f"pending-{secrets.token_hex(16)}",
+            "name": name,
+            "deviceType": kind,
+            "status": "PENDING",
+            "activationCodeHash": secret_digest(code),
+            "createdAt": datetime.now(UTC),
+            "serverUpdatedAt": datetime.now(UTC),
+        }
+        try:
+            devices.insert_one(document)
+        except DuplicateKeyError:
+            # L'index unique ferme la fenêtre entre la vérification et l'insertion.
+            if (
+                devices.find_one({"activationCodeHash": secret_digest(code)}) is not None
+                or devices.find_one({"activationCode": code}) is not None
+            ):
+                continue
+            raise
+        return name, kind, code
+
+    raise RuntimeError(
+        f"Impossible de générer un code unique après {max_code_attempts} tentatives."
+    )
+
+
+def add_devices_interactively(
+    db,
+    *,
+    input_func=None,
+    print_func=None,
+    code_factory=activation_code,
+) -> list[tuple[str, str, str]]:
+    """Menu additif permettant d'ajouter autant de postes que souhaité."""
+    prompt = input if input_func is None else input_func
+    output = print if print_func is None else print_func
+    issued: list[tuple[str, str, str]] = []
+
+    try:
+        ensure_unique_activation_code_index(db)
+        while True:
+            output("\nAjout de postes — aucune donnée existante ne sera modifiée.")
+            output("  1. Ajouter un poste")
+            output("  0. Terminer")
+            choice = prompt("Votre choix : ").strip()
+            if choice == "0":
+                return issued
+            if choice != "1":
+                output("Choix invalide : saisissez 1 ou 0.")
+                continue
+
+            name = prompt("Nom du poste : ").strip()
+            if not name:
+                output("Le nom du poste ne peut pas être vide.")
+                continue
+
+            while True:
+                output("Type du poste : 1. ADMIN   2. KIOSK")
+                kind_choice = prompt("Votre choix : ").strip()
+                if kind_choice in {"1", "2"}:
+                    kind = "ADMIN" if kind_choice == "1" else "KIOSK"
+                    break
+                output("Type invalide : saisissez 1 (ADMIN) ou 2 (KIOSK).")
+
+            device = create_device(db, name, kind, code_factory=code_factory)
+            issued.append(device)
+            output(f"Poste ajouté : {device[0]} ({device[1]})")
+            output(f"Code d'activation à usage unique : {device[2]}")
+    except (KeyboardInterrupt, EOFError):
+        output("\nMenu interrompu. Les postes déjà ajoutés restent enregistrés.")
+        return issued
 
 
 def _stamp(now: datetime) -> str:
@@ -314,29 +438,151 @@ def _stamp(now: datetime) -> str:
 
 
 def reissue_codes(db) -> list[tuple[str, str, str]]:
-    """Réémet un code d'activation neuf pour chaque poste de ``DEVICES``.
+    """Renouvelle les codes des seuls postes par défaut encore en attente.
 
-    Les postes déjà activés ne sont pas touchés : ils continuent de
-    fonctionner. Seules les attentes d'activation sont remplacées, parce
-    qu'un code non consommé qui traîne est un code de trop.
+    Les postes approuvés et les postes ajoutés manuellement ne sont jamais
+    ciblés ici ; utilisez ``--gerer-postes`` pour une opération par identifiant.
     """
     issued: list[tuple[str, str, str]] = []
     for name, kind in DEVICES:
-        db["devices"].delete_many({"name": name, "status": "PENDING"})
+        pending = [
+            row
+            for row in db["devices"].find({"name": name, "status": "PENDING"})
+            if row.get("deviceType", kind) == kind
+        ]
+        if not pending:
+            continue
+        if len(pending) > 1:
+            raise RuntimeError(
+                f"Plusieurs postes « {name} » sont en attente ; "
+                "utilisez --gerer-postes pour les cibler par ID."
+            )
+
         code = activation_code()
-        db["devices"].insert_one(
+        now = datetime.now(UTC)
+        db["devices"].update_one(
+            {"_id": pending[0]["_id"], "status": "PENDING"},
             {
-                "_id": f"pending-{secrets.token_hex(8)}",
-                "name": name,
-                "deviceType": kind,
-                "status": "PENDING",
-                "activationCode": code,
-                "createdAt": datetime.now(UTC),
-                "serverUpdatedAt": datetime.now(UTC),
-            }
+                "$set": {
+                    "activationCodeHash": secret_digest(code),
+                    "serverUpdatedAt": now,
+                },
+                "$unset": {"activationCode": ""},
+            },
         )
         issued.append((name, kind, code))
     return issued
+
+
+def revoke_device(db, device_id: str) -> None:
+    """Révoque un poste identifié sans toucher aux autres enregistrements."""
+    devices = db["devices"]
+    if devices.find_one({"_id": device_id}) is None:
+        raise ValueError("ID de poste introuvable.")
+
+    now = datetime.now(UTC)
+    devices.update_one(
+        {"_id": device_id},
+        {
+            "$set": {
+                "status": "REVOKED",
+                "serverUpdatedAt": now,
+                "updated_at": now.isoformat(),
+            },
+            "$unset": {"activationCode": "", "activationCodeHash": ""},
+        },
+    )
+
+
+def reissue_device_code(db, device_id: str) -> str:
+    """Prépare une réactivation ciblée, en invalidant l'ancien jeton."""
+    devices = db["devices"]
+    document = devices.find_one({"_id": device_id})
+    if document is None:
+        raise ValueError("ID de poste introuvable.")
+    if document.get("status") not in {"PENDING", "REVOKED"}:
+        raise ValueError("Révoquez d'abord le poste avant de le remplacer.")
+
+    code = activation_code()
+    now = datetime.now(UTC)
+    result = devices.update_one(
+        {"_id": device_id, "status": document["status"]},
+        {
+            "$set": {
+                "status": "PENDING",
+                "activationCodeHash": secret_digest(code),
+                "serverUpdatedAt": now,
+                "updated_at": now.isoformat(),
+            },
+            "$unset": {"activationCode": "", "tokenHash": ""},
+        },
+    )
+    if not result.matched_count:
+        raise RuntimeError("Le poste a changé d'état. Relisez la liste puis réessayez.")
+    return code
+
+
+def manage_devices_interactively(
+    db,
+    *,
+    input_func=None,
+    print_func=None,
+) -> None:
+    """Menu de cycle de vie des postes, les opérations ciblent toujours leur ID."""
+    prompt = input if input_func is None else input_func
+    output = print if print_func is None else print_func
+    devices = db["devices"]
+
+    def show_devices() -> list[dict]:
+        rows = list(devices.find({}))
+        rows.sort(key=lambda row: (str(row.get("name", "")).casefold(), str(row["_id"])))
+        if not rows:
+            output("Aucun poste enregistré.")
+            return rows
+        output("\nPostes enregistrés :")
+        for row in rows:
+            output(
+                f"  {row['_id']} — {row.get('name', 'Sans nom')} "
+                f"({row.get('deviceType', row.get('device_type', '?'))}) "
+                f"[{row.get('status', 'UNKNOWN')}]"
+            )
+        return rows
+
+    try:
+        while True:
+            output("\nGestion des postes")
+            output("  1. Lister les postes")
+            output("  2. Révoquer un poste")
+            output("  3. Réactiver/remplacer un poste")
+            output("  0. Terminer")
+            choice = prompt("Votre choix : ").strip()
+            if choice == "0":
+                return
+            if choice == "1":
+                show_devices()
+                continue
+            if choice not in {"2", "3"}:
+                output("Choix invalide : saisissez 1, 2, 3 ou 0.")
+                continue
+
+            rows = show_devices()
+            device_id = prompt("ID exact du poste : ").strip()
+            device = next((row for row in rows if str(row["_id"]) == device_id), None)
+            if device is None:
+                output("ID introuvable ; aucun poste n'a été modifié.")
+                continue
+            output(f"Poste sélectionné : {device.get('name', 'Sans nom')} ({device_id})")
+            if prompt("Confirmer en tapant OUI : ").strip() != "OUI":
+                output("Opération annulée.")
+                continue
+            if choice == "2":
+                revoke_device(db, device_id)
+                output("Poste révoqué.")
+            else:
+                code = reissue_device_code(db, device_id)
+                output(f"Nouveau code à usage unique : {code}")
+    except (KeyboardInterrupt, EOFError):
+        output("\nMenu interrompu. Les opérations déjà confirmées restent enregistrées.")
 
 
 def reissue_passwords(db) -> list[tuple[str, str, str]]:
@@ -438,6 +684,15 @@ def main() -> int:
     reset = "--reset" in sys.argv
     want_codes = "--codes" in sys.argv
     want_passwords = "--mots-de-passe" in sys.argv
+    add_device_mode = "--ajouter-poste" in sys.argv
+    manage_device_mode = "--gerer-postes" in sys.argv
+    if (add_device_mode or manage_device_mode) and (
+        reset or want_codes or want_passwords or (add_device_mode and manage_device_mode)
+    ):
+        raise SystemExit(
+            "--ajouter-poste et --gerer-postes ne peuvent pas être combinés "
+            "entre eux ni avec --reset, --codes ou --mots-de-passe."
+        )
     uri = read_uri()
 
     try:
@@ -461,6 +716,26 @@ def main() -> int:
 
     db = client[DATABASE]
     print("Connexion établie.\n")
+
+    if add_device_mode:
+        try:
+            add_devices_interactively(db)
+        except Exception as error:
+            print(f"Impossible d'ajouter un poste : {error}", file=sys.stderr)
+            return 1
+        finally:
+            client.close()
+        return 0
+
+    if manage_device_mode:
+        try:
+            manage_devices_interactively(db)
+        except Exception as error:
+            print(f"Impossible de gérer les postes : {error}", file=sys.stderr)
+            return 1
+        finally:
+            client.close()
+        return 0
 
     if reset:
         print("⚠ Vidage des données métier (comptes et postes conservés)…")

@@ -24,11 +24,13 @@ from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
+    QBoxLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -45,8 +47,13 @@ from cscom.biometrics.qr_scanner import QRScanner, StableQRReader
 from cscom.core.clock import local_now
 from cscom.core.enums import AnomalyCode, PunchType
 from cscom.data.database import connection, transaction
+from cscom.services.audio_feedback import AudioFeedback
 from cscom.services.context import AppContext
-from cscom.services.device_settings import face_threshold, resolve_camera_index
+from cscom.services.device_settings import (
+    audio_settings,
+    face_threshold,
+    resolve_camera_index,
+)
 from cscom.services.punch_service import BadgeResolution, PunchService
 from cscom.ui.views.kiosk.incident_dialog import IncidentDialog
 
@@ -75,6 +82,7 @@ class State(Enum):
     WAITING = auto()
     VERIFYING = auto()
     CONFIRMED = auto()  # visage reconnu, écriture en cours
+    CHOOSING = auto()
     RESULT = auto()
     CAMERA_DOWN = auto()
 
@@ -106,6 +114,8 @@ class PunchView(QWidget):
         self._busy = False
         self._engine: FaceEngine | None = None
         self._engine_error: str | None = None
+        self.audio: AudioFeedback | None = None
+        self._pending_selection: tuple[str, float, float] | None = None
         # Seuil relu au démarrage : le régler dans l'administration doit avoir
         # un effet, sinon le réglage n'est qu'un décor.
         self._threshold: float | None = None
@@ -140,6 +150,8 @@ class PunchView(QWidget):
             self._threshold = face_threshold(
                 conn, self._engine.default_threshold if self._engine else 0.60
             )
+            audio_enabled, audio_volume = audio_settings(conn)
+        self.audio = AudioFeedback(enabled=audio_enabled, volume=audio_volume)
 
         self._set_state(State.STARTING)
         self.camera.start()
@@ -157,28 +169,38 @@ class PunchView(QWidget):
 
         root.addWidget(self._build_header())
 
-        body = QHBoxLayout()
-        body.setContentsMargins(40, 24, 40, 24)
-        body.setSpacing(36)
+        body = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        body.setContentsMargins(24, 16, 24, 16)
+        body.setSpacing(20)
 
         self.preview = QLabel()
         self.preview.setObjectName("KioskPreview")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview.setMinimumSize(640, 480)
+        self.preview.setMinimumSize(300, 220)
         body.addWidget(self.preview, 3)
 
         panel = self._build_panel()
         # Largeur plancher : en dessous, un nom composé passe sur trois lignes
         # et le message perd toute force.
-        panel.setMinimumWidth(500)
-        body.addWidget(panel, 2)
+        panel.setMinimumWidth(0)
+        self.panel_scroll = QScrollArea()
+        self.panel_scroll.setWidget(panel)
+        self.panel_scroll.setWidgetResizable(True)
+        self.panel_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.panel_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.panel_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        body.addWidget(self.panel_scroll, 2)
         root.addLayout(body, 1)
         root.addWidget(self._build_footer())
 
     def _build_header(self) -> QWidget:
         bar = QFrame()
         bar.setObjectName("KioskHeader")
-        bar.setFixedHeight(76)
+        bar.setMinimumHeight(64)
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(36, 0, 36, 0)
 
@@ -234,13 +256,20 @@ class PunchView(QWidget):
         )
         layout.addWidget(self.confirm_bar)
 
+        self.action_container = QWidget()
+        self.action_layout = QVBoxLayout(self.action_container)
+        self.action_layout.setContentsMargins(0, 0, 0, 0)
+        self.action_layout.setSpacing(8)
+        self.action_container.setVisible(False)
+        layout.addWidget(self.action_container)
+
         layout.addStretch()
         return panel
 
     def _build_footer(self) -> QWidget:
         bar = QFrame()
         bar.setObjectName("KioskFooter")
-        bar.setFixedHeight(72)
+        bar.setMinimumHeight(56)
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(36, 0, 36, 0)
 
@@ -261,6 +290,7 @@ class PunchView(QWidget):
 
     def _set_state(self, state: State) -> None:
         self._state = state
+        self.action_container.setVisible(False)
         if state is State.STARTING:
             self._show_panel("⏳", "Démarrage…", "La caméra s'allume.", "", "#0B6FB8")
         elif state is State.WAITING:
@@ -275,6 +305,7 @@ class PunchView(QWidget):
     def _show_panel(
         self, icon: str, headline: str, subline: str, extra: str, colour: str
     ) -> None:
+        self.action_container.setVisible(False)
         self.icon.setText(icon)
         self.headline.setText(headline)
         self.headline.setStyleSheet(
@@ -286,6 +317,8 @@ class PunchView(QWidget):
     def _back_to_waiting(self) -> None:
         self._attempt = None
         self._pending_outcome = None
+        self._pending_selection = None
+        self.action_container.setVisible(False)
         self.confirm_bar.setVisible(False)
         self.stable.reset()
         if self._state is not State.CAMERA_DOWN:
@@ -296,6 +329,8 @@ class PunchView(QWidget):
     def _on_camera_failed(self, error: CameraError) -> None:
         self._state = State.CAMERA_DOWN
         self._attempt = None
+        if self.audio is not None:
+            self.audio.read_error()
         self.preview.setPixmap(QPixmap())
         self.preview.setText("")
         self._show_panel("📷", error.title, error.advice, "", "#DC2626")
@@ -309,6 +344,7 @@ class PunchView(QWidget):
 
         if self._busy or self._state in (
             State.CONFIRMED,
+            State.CHOOSING,
             State.RESULT,
             State.CAMERA_DOWN,
         ):
@@ -456,6 +492,9 @@ class PunchView(QWidget):
         """
         self._state = State.CONFIRMED
         self._show_confirmation(attempt.resolution.display_name)
+        badge = attempt.resolution.badge
+        assert badge is not None
+        self._pending_selection = (badge.badge_code, score, threshold)
 
         # L'écriture qui suit est courte mais bloquante : sans ce rafraîchissement
         # explicite, la confirmation ne serait peinte qu'après, donc jamais vue.
@@ -464,7 +503,7 @@ class PunchView(QWidget):
         with transaction() as conn:
             outcome = self.service.execute(
                 conn,
-                attempt.resolution.badge.badge_code,
+                badge.badge_code,
                 face_score=score,
                 face_threshold=threshold,
             )
@@ -511,27 +550,102 @@ class PunchView(QWidget):
         self._state = State.RESULT
 
         if not outcome.recorded:
+            if outcome.available_types:
+                self._pending_outcome = outcome
+                self._show_movement_choices(outcome)
+                return
             # Doublon le plus souvent : ce n'est pas un échec, seulement une
             # information.
             self._show_panel(
                 "ℹ️", outcome.title, outcome.detail, "", "#0B6FB8"
             )
+            if (
+                outcome.anomaly not in (None, AnomalyCode.DUPLICATE)
+                and self.audio is not None
+            ):
+                self.audio.operation_failed()
             self._result_timer.start(RESULT_DURATION)
             return
 
-        is_arrival = outcome.event_type is PunchType.IN
+        event_type = outcome.event_type
+        assert event_type is not None
         colour = "#F59E0B" if outcome.late_minutes else "#16A34A"
         icon = "✅" if not outcome.late_minutes else "⚠️"
+        greeting = (
+            "Bienvenue"
+            if event_type is PunchType.IN
+            else "Au revoir"
+            if event_type is PunchType.OUT
+            else outcome.employee_name
+        )
 
         self._show_panel(
             icon,
-            f"{outcome.greeting} {outcome.employee_name}",
-            f"{'Arrivée' if is_arrival else 'Départ'} enregistré"
-            f"{'e' if is_arrival else ''} à {outcome.moment:%H:%M}",
+            f"{greeting} {outcome.employee_name}"
+            if event_type in (PunchType.IN, PunchType.OUT)
+            else f"{event_type.label} enregistré",
+            f"{event_type.label} à {outcome.moment:%H:%M}",
             outcome.detail,
             colour,
         )
+        if self.audio is not None:
+            self.audio.operation_succeeded(event_type)
         self._result_timer.start(RESULT_DURATION)
+
+    def _show_movement_choices(self, outcome) -> None:
+        self._state = State.CHOOSING
+        self._show_panel(
+            "👆",
+            "Choisissez votre mouvement",
+            outcome.employee_name,
+            outcome.detail,
+            "#0B6FB8",
+        )
+        while self.action_layout.count():
+            item = self.action_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+        for event_type in outcome.available_types:
+            button = QPushButton(event_type.label)
+            button.setObjectName(
+                "Primary" if event_type is PunchType.OUT else "Ghost"
+            )
+            button.setMinimumHeight(44)
+            button.clicked.connect(
+                lambda _, movement=event_type: self._select_movement(movement)
+            )
+            self.action_layout.addWidget(button)
+
+        cancel = QPushButton("Annuler")
+        cancel.setObjectName("Ghost")
+        cancel.setMinimumHeight(40)
+        cancel.clicked.connect(self._back_to_waiting)
+        self.action_layout.addWidget(cancel)
+        self.action_container.setVisible(True)
+
+    def _select_movement(self, event_type: PunchType) -> None:
+        selection = self._pending_selection
+        pending = self._pending_outcome
+        if selection is None or pending is None:
+            return
+
+        badge, score, threshold = selection
+        self._state = State.CONFIRMED
+        self._show_confirmation(pending.employee_name)
+        QApplication.processEvents()
+        with transaction() as conn:
+            outcome = self.service.execute(
+                conn,
+                badge,
+                face_score=score,
+                face_threshold=threshold,
+                requested_type=event_type,
+                confirmation=True,
+            )
+        self._pending_outcome = outcome
+        self._show_outcome()
 
     def _reject_face(
         self, attempt: Attempt, anomaly: AnomalyCode, title: str, detail: str
@@ -554,6 +668,8 @@ class PunchView(QWidget):
         self._state = State.RESULT
         self.stable.reset()
         self._show_panel("⛔", title, detail, "", "#DC2626")
+        if self.audio is not None:
+            self.audio.operation_failed()
         self._result_timer.start(ERROR_DURATION)
 
     # --- Incident ------------------------------------------------------------

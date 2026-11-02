@@ -17,7 +17,10 @@ from cscom.services.auth_service import AuthService
 from cscom.services.bootstrap_service import BootstrapService
 from cscom.services.context import AppContext
 from cscom.services.device_settings import (
+    AUDIO_ENABLED,
+    AUDIO_VOLUME,
     CAMERA_INDEX,
+    audio_settings,
     camera_index,
     camera_label,
     face_threshold,
@@ -104,6 +107,22 @@ def test_threshold_is_read_back(poste: AppContext) -> None:
 
     with connection() as conn:
         assert face_threshold(conn) == 0.55
+
+
+def test_audio_settings_are_local_and_clamped(poste: AppContext) -> None:
+    with connection() as conn:
+        assert audio_settings(conn) == (True, 80)
+
+    with transaction() as conn:
+        set_value(conn, AUDIO_ENABLED, "false")
+        set_value(conn, AUDIO_VOLUME, "120")
+
+    with connection() as conn:
+        assert audio_settings(conn) == (False, 100)
+        settings = conn.execute(select(schema.app_settings)).all()
+    audio_rows = {row.key: row for row in settings if row.key in (AUDIO_ENABLED, AUDIO_VOLUME)}
+    assert len(audio_rows) == 2
+    assert all(not row.is_synced for row in audio_rows.values())
 
 
 def test_resolve_camera_index_without_a_connection(poste: AppContext) -> None:

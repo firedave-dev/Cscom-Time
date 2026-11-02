@@ -62,6 +62,17 @@ class AppContext:
         self.write = WriteContext(device_uuid=device.uuid, clock=self.clock)
         self.user: CurrentUser | None = None
         self.session_uuid: str | None = None
+        self.api_user_token: str | None = None
+
+    def bind_device_uuid(self, device_uuid: str) -> None:
+        """Adopt the immutable identity allocated by the activation server."""
+        self.device.uuid = device_uuid
+        self.clock = HybridClock(device_uuid)
+        self.write = WriteContext(
+            device_uuid=device_uuid,
+            clock=self.clock,
+            user_uuid=self.user.uuid if self.user else None,
+        )
 
     # --- Session -------------------------------------------------------------
 
@@ -73,6 +84,7 @@ class AppContext:
     def sign_out(self) -> None:
         self.user = None
         self.session_uuid = None
+        self.api_user_token = None
         self.write.with_user(None)
 
     @property

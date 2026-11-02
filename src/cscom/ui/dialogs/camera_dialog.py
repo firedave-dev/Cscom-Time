@@ -59,7 +59,7 @@ class CameraDialog(QDialog):
         self._probe: _ProbeWorker | None = None
 
         self.setWindowTitle("Choisir la caméra du poste")
-        self.setMinimumSize(880, 560)
+        self.setMinimumSize(640, 440)
         self.setObjectName("Root")
 
         layout = QVBoxLayout(self)
@@ -84,7 +84,7 @@ class CameraDialog(QDialog):
         left = Card()
         left.add_title("Caméras détectées")
         self.list = QListWidget()
-        self.list.setMinimumWidth(300)
+        self.list.setMinimumWidth(180)
         self.list.currentRowChanged.connect(self._on_selection)
         left.body().addWidget(self.list)
 
@@ -103,7 +103,7 @@ class CameraDialog(QDialog):
         self.preview = QLabel()
         self.preview.setObjectName("KioskPreview")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview.setMinimumSize(420, 320)
+        self.preview.setMinimumSize(280, 200)
         self.preview.setText("Aucune caméra sélectionnée")
         right.body().addWidget(self.preview)
         body.addWidget(right, 3)

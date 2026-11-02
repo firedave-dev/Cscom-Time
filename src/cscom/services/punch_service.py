@@ -17,7 +17,7 @@ détail.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, tzinfo
 
 import numpy as np
 from sqlalchemy.engine import Connection, Row
@@ -35,6 +35,7 @@ from cscom.core.enums import (
 from cscom.core.rules.attendance_rules import (
     DaySchedule,
     PunchDecision,
+    allowed_next_types,
     format_duration,
     summarise_day,
 )
@@ -89,6 +90,7 @@ class PunchOutcome:
     anomaly: AnomalyCode | None = None
     title: str = ""
     detail: str = ""
+    available_types: tuple[PunchType, ...] = ()
 
     @property
     def greeting(self) -> str:
@@ -262,16 +264,71 @@ class PunchService:
         )
 
     def evaluate(
-        self, conn: Connection, employee_uuid: str, moment: datetime | None = None
+        self,
+        conn: Connection,
+        employee_uuid: str,
+        moment: datetime | None = None,
+        *,
+        requested_type: PunchType | None = None,
+        confirmation: bool = False,
     ) -> tuple[PunchDecision, str, DaySchedule]:
         """Applique les règles. Rend la décision, la journée visée et l'horaire."""
         from cscom.core.rules.attendance_rules import decide_punch
 
         now = ensure_local(moment) if moment else local_now()
-        work_date = work_date_for(now)
+        work_date = self._work_date_for_employee(conn, employee_uuid, now)
         schedule = self.schedule_for(conn, employee_uuid, date.fromisoformat(work_date))
         events = self.events.rule_events_for_day(conn, employee_uuid, work_date)
-        return decide_punch(now, schedule, events), work_date, schedule
+        return (
+            decide_punch(
+                now,
+                schedule,
+                events,
+                requested_type=requested_type,
+                confirmation=confirmation,
+            ),
+            work_date,
+            schedule,
+        )
+
+    def _work_date_for_employee(
+        self, conn: Connection, employee_uuid: str, moment: datetime
+    ) -> str:
+        """Keep an open night shift on its start date until the next shift."""
+        today = moment.date()
+        for days_back in range(1, 8):
+            shift_date = date.fromordinal(today.toordinal() - days_back)
+            shift_date_text = shift_date.isoformat()
+            shift_events = self.events.rule_events_for_day(
+                conn, employee_uuid, shift_date_text
+            )
+            if not shift_events or allowed_next_types(shift_events) == (PunchType.IN,):
+                continue
+
+            shift_schedule = self.schedule_for(conn, employee_uuid, shift_date)
+            if not shift_schedule.crosses_midnight or shift_schedule.end is None:
+                continue
+
+            next_start = self._next_scheduled_start(
+                conn, employee_uuid, shift_date, moment.tzinfo
+            )
+            if next_start is not None and moment < next_start:
+                return shift_date_text
+        return work_date_for(moment)
+
+    def _next_scheduled_start(
+        self,
+        conn: Connection,
+        employee_uuid: str,
+        shift_date: date,
+        tz: tzinfo | None,
+    ) -> datetime | None:
+        for days_ahead in range(1, 8):
+            next_date = date.fromordinal(shift_date.toordinal() + days_ahead)
+            schedule = self.schedule_for(conn, employee_uuid, next_date)
+            if schedule.is_working_day and schedule.start is not None:
+                return datetime.combine(next_date, schedule.start, tzinfo=tz)
+        return None
 
     # --- 4. Enregistrement ---------------------------------------------------
 
@@ -292,6 +349,7 @@ class PunchService:
         """Écrit le pointage, recalcule la journée, journalise. Tout ou rien."""
         employee = resolution.employee
         assert employee is not None  # garanti par resolve_badge
+        assert decision.event_type is not None  # seul un mouvement accepté est écrit
 
         event_uuid = self.events.record(
             conn,
@@ -449,6 +507,8 @@ class PunchService:
         face_threshold: float | None = None,
         moment: datetime | None = None,
         method: PunchMethod = PunchMethod.QR_FACE,
+        requested_type: PunchType | None = None,
+        confirmation: bool = False,
     ) -> PunchOutcome:
         """Chaîne complète, du texte scanné au pointage écrit.
 
@@ -476,11 +536,17 @@ class PunchService:
                 detail=resolution.detail,
             )
 
-        decision, work_date, schedule = self.evaluate(conn, resolution.employee.uuid, now)
+        decision, work_date, schedule = self.evaluate(
+            conn,
+            resolution.employee.uuid,
+            now,
+            requested_type=requested_type,
+            confirmation=confirmation,
+        )
 
         if not decision.accepted:
             # Un doublon n'est pas un incident : on l'affiche, on ne l'écrit pas.
-            if decision.anomaly is not AnomalyCode.DUPLICATE:
+            if decision.anomaly not in (None, AnomalyCode.DUPLICATE):
                 self.record_rejection(
                     conn,
                     resolution=resolution,
@@ -496,6 +562,7 @@ class PunchService:
                 anomaly=decision.anomaly,
                 title=decision.message,
                 detail=decision.detail,
+                available_types=decision.available_types,
             )
 
         return self.commit(

@@ -2,7 +2,9 @@
 
 Contient ce qui ne doit jamais apparaître en clair sur le disque : la clé de
 signature des badges, la clé d'organisation qui protège les encodages faciaux,
-l'URI MongoDB et les webhooks Discord.
+l'URL de l'API, les jetons du poste et des sessions utilisateur, ainsi que les
+webhooks Discord. L'URI MongoDB n'est conservée que pour repérer les
+installations héritées à migrer.
 
 Protection : le fichier est chiffré en AES-256-GCM avec une clé elle-même
 protégée par **DPAPI** (``CryptProtectData``, portée machine). Conséquence
@@ -39,6 +41,9 @@ _KEY_FILE = "device.key"
 BADGE_HMAC_KEY = "badge_hmac_key"
 ORG_ENCRYPTION_KEY = "org_encryption_key"
 MONGO_URI = "mongo_uri"
+API_URL = "api_url"
+DEVICE_TOKEN = "device_token"
+API_USER_TOKENS = "api_user_tokens"
 DISCORD_WEBHOOKS = "discord_webhooks"
 
 
@@ -184,6 +189,57 @@ class SecretStore:
 
     def set_mongo_uri(self, uri: str) -> None:
         self.set(MONGO_URI, uri)
+
+    def api_url(self) -> str | None:
+        return self.get(API_URL)
+
+    def set_api_url(self, url: str) -> None:
+        self.set(API_URL, url.rstrip("/"))
+
+    def device_token(self) -> str | None:
+        return self.get(DEVICE_TOKEN)
+
+    def set_device_token(self, token: str) -> None:
+        self.set(DEVICE_TOKEN, token)
+
+    def api_user_token(self, api_url: str, user_uuid: str) -> str | None:
+        tokens = self.get(API_USER_TOKENS, {})
+        endpoint_tokens = (
+            tokens.get(api_url.rstrip("/"), {}) if isinstance(tokens, dict) else {}
+        )
+        token = endpoint_tokens.get(user_uuid) if isinstance(endpoint_tokens, dict) else None
+        return token if isinstance(token, str) else None
+
+    def api_user_tokens(self, api_url: str) -> dict[str, str]:
+        tokens = self.get(API_USER_TOKENS, {})
+        endpoint_tokens = (
+            tokens.get(api_url.rstrip("/"), {}) if isinstance(tokens, dict) else {}
+        )
+        if not isinstance(endpoint_tokens, dict):
+            return {}
+        return {
+            user_uuid: token
+            for user_uuid, token in endpoint_tokens.items()
+            if isinstance(user_uuid, str) and isinstance(token, str)
+        }
+
+    def set_api_user_token(
+        self, api_url: str, user_uuid: str, token: str | None
+    ) -> None:
+        endpoint = api_url.rstrip("/")
+        tokens = self.get(API_USER_TOKENS, {})
+        tokens = dict(tokens) if isinstance(tokens, dict) else {}
+        endpoint_tokens = tokens.get(endpoint, {})
+        endpoint_tokens = dict(endpoint_tokens) if isinstance(endpoint_tokens, dict) else {}
+        if token:
+            endpoint_tokens[user_uuid] = token
+        else:
+            endpoint_tokens.pop(user_uuid, None)
+        if endpoint_tokens:
+            tokens[endpoint] = endpoint_tokens
+        else:
+            tokens.pop(endpoint, None)
+        self.set(API_USER_TOKENS, tokens)
 
     def discord_webhooks(self) -> dict[str, str]:
         return self.get(DISCORD_WEBHOOKS, {}) or {}

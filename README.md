@@ -2,7 +2,8 @@
 
 Application de bureau hors ligne pour le Centre de Santé Communautaire de
 Socoura : fiches du personnel, badges QR, pointage par double authentification
-(badge + visage), congés, gardes, rapports PDF et synchronisation MongoDB.
+(badge + visage), congés, gardes, rapports PDF et synchronisation via une API
+centrale.
 
 ---
 
@@ -17,9 +18,9 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe run.py
 ```
 
-Au tout premier lancement, l'application demande le nom et l'usage du poste,
-crée la base de données puis affiche **une seule fois** les mots de passe
-provisoires des trois comptes. Notez-les ou enregistrez-les avec le bouton prévu.
+Au premier lancement empaqueté, l'application demande l'URL HTTPS de l'API
+centrale et le code d'activation du poste. En développement depuis les sources,
+elle peut également être initialisée en mode local.
 
 Les identifiants des trois comptes de base sont fixes : `pointage`,
 `administration`, `dev`. Seuls les mots de passe sont tirés au hasard.
@@ -58,39 +59,71 @@ de mot de passe doit rester visible.
 | 3 | Congés et absences | **livré** |
 | 4 | Gardes : planning + tableau hebdomadaire imprimable | **livré** |
 | 5 | Rapports, PDF, statistiques, graphiques | **livré** |
-| 6 | Synchronisation MongoDB + journalisation Discord | **moteur livré, activation à faire** |
+| 6 | API centrale, autorisations par rôle, synchronisation et journalisation Discord | **implémenté, tests automatisés réussis** |
 | 7 | Empaquetage, installeur, lancement au démarrage | **recettes livrées, build à lancer** |
 
 ### Mise en service
 
-**1. Préparer la base centrale** — une seule fois, depuis un poste connecté :
+**1. Démarrer l'API centrale** sur un serveur administré par le centre :
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-api.txt
+$env:CSCOM_MONGO_URI = "mongodb+srv://…"
+$env:CSCOM_API_ADMIN_TOKEN = "<secret aléatoire long>"
+.\.venv\Scripts\python.exe -m cscom.api
+```
+
+Le service écoute sur `127.0.0.1:8000` par défaut. Publiez-le derrière un
+reverse proxy HTTPS et limitez l'accès MongoDB à l'adresse IP du serveur API.
+L'URI MongoDB ne doit jamais être configurée sur les postes utilisateurs.
+
+**2. Préparer les comptes et postes** depuis un poste d'administration fiable :
 
 ```powershell
 .\.venv\Scripts\python.exe tools\seed_mongo.py
 ```
 
-Le script demande l'adresse Atlas à la saisie (jamais en argument : elle
-finirait dans l'historique du terminal), crée les index, le document
-d'organisation, et affiche les **codes d'activation** des postes.
+Le script lit `CSCOM_MONGO_URI` dans l'environnement ou le demande sans
+l'afficher. Il crée les index, le document d'organisation, les comptes et les
+codes d'activation (seuls leurs condensats sont conservés dans la base).
 
-**2. Régler la console Atlas**, ce que le script ne peut pas faire :
+Pour ajouter ensuite des postes sans modifier les postes existants, lancer
+le menu interactif :
 
-| Réglage | Valeur |
-|---|---|
-| Network Access | `0.0.0.0/0` — la liste d'IP ne se désactive pas, et le centre n'a pas d'adresse fixe |
-| Database Access | rôle **personnalisé** sur `cscom_socoura` : `find`, `insert`, `update`. Ni `dropCollection`, ni `dropDatabase`, ni accès à `admin` |
+```powershell
+.\.venv\Scripts\python.exe tools\seed_mongo.py --ajouter-poste
+```
 
-Ce rôle restreint est ce qui fait qu'une fuite de l'adresse permet de lire,
-jamais de détruire.
+Pour lister, révoquer ou remplacer un poste par son identifiant :
 
-**3. Dans l'application** — compte développeur → Administration :
-- *Synchronisation* : coller l'adresse, « Tester la connexion », enregistrer ;
+```powershell
+.\.venv\Scripts\python.exe tools\seed_mongo.py --gerer-postes
+```
+
+**3. Activer chaque poste** — saisir l'URL de l'API et le code à usage unique
+émis par l'outil d'administration. L'activation peut être faite ultérieurement
+sur une installation existante ; les données SQLite locales sont conservées.
+
+**4. Dans l'application** — compte développeur → Administration :
+- *API centrale* : coller l'URL HTTPS, « Tester la connexion », enregistrer ;
 - *Discord* : coller les adresses de webhook, « Envoyer un message de test » ;
 - *Paramètres* : choisir la caméra du poste et le seuil facial.
 
-**4. Construire l'installeur** : voir [docs/06-packaging.md](docs/06-packaging.md).
+La révocation prend effet au prochain contact API. Hors ligne, les pointages et
+autres écritures restent locaux et sont conservés ; un poste dont la révocation
+est confirmée suspend ses opérations jusqu'à sa réactivation.
 
-**5. Calibrer sur le terrain** — seuil facial avec plusieurs agents sur
+Chaque connexion vérifie aussi le compte et son rôle auprès de l'API lorsque
+celle-ci est accessible. Les écritures ne sont synchronisées qu'avec une session
+utilisateur centrale autorisée ; sans réseau ou sans session, elles restent dans
+la file locale et seront réessayées après reconnexion. La session est liée au
+poste, expire après 12 heures d'inactivité et est invalidée si le compte est
+désactivé ou si son mot de passe change. Les corrections manuelles de pointage
+requièrent le droit `attendance.correct`.
+
+**5. Construire l'installeur** : voir [docs/06-packaging.md](docs/06-packaging.md).
+
+**6. Calibrer sur le terrain** — seuil facial avec plusieurs agents sur
 plusieurs jours, et lecture de vrais badges imprimés à la caméra.
 
 ### Choisir la caméra d'un poste
@@ -110,7 +143,7 @@ src/cscom/
 ├── data/        schéma, dépôts, migrations
 ├── services/    orchestration : c'est là que vivent les règles d'usage
 ├── biometrics/  caméra, QR, reconnaissance faciale
-├── sync/        synchronisation MongoDB
+├── sync/        moteur et client de synchronisation API
 ├── reports/     PDF, graphiques, exports
 └── ui/          interface PyQt6
 ```
@@ -194,6 +227,10 @@ c'est ce fichier qu'Alembic compare à la base pour produire les migrations.
   une autre fiche le rend illisible.
 - Clé du coffre local protégée par DPAPI Windows — copier les fichiers sur une
   autre machine ne permet pas de les lire.
+- API centrale : les postes s'authentifient avec un jeton distinct par appareil
+  et un jeton de session utilisateur ; seuls les condensats des jetons sont
+  conservés côté serveur. Les autorisations sont contrôlées côté API à chaque
+  écriture et ne sont jamais déduites du type de poste.
 - Badges QR : jeton signé HMAC-SHA256. Un badge imprimé sans la clé du centre
   est refusé. La réémission incrémente un numéro de série, ce qui neutralise
   immédiatement un badge perdu.

@@ -107,14 +107,18 @@ class PunchType(StrEnum):
     OUT = "OUT"
     BREAK_OUT = "BREAK_OUT"
     BREAK_IN = "BREAK_IN"
+    TEMP_OUT = "TEMP_OUT"
+    RETURN = "RETURN"
 
     @property
     def label(self) -> str:
         return {
             PunchType.IN: "Arrivée",
-            PunchType.OUT: "Départ",
-            PunchType.BREAK_OUT: "Sortie pause",
-            PunchType.BREAK_IN: "Retour pause",
+            PunchType.OUT: "Départ définitif",
+            PunchType.BREAK_OUT: "Début de pause",
+            PunchType.BREAK_IN: "Fin de pause",
+            PunchType.TEMP_OUT: "Sortie temporaire",
+            PunchType.RETURN: "Retour",
         }[self]
 
 
@@ -137,6 +141,7 @@ class PunchStatus(StrEnum):
 class AnomalyCode(StrEnum):
     DUPLICATE = "DUPLICATE"
     MISSING_PAIR = "MISSING_PAIR"
+    URGENT_EXIT = "URGENT_EXIT"
     OUT_OF_RANGE = "OUT_OF_RANGE"
     FACE_MISMATCH = "FACE_MISMATCH"
     BADGE_REVOKED = "BADGE_REVOKED"
@@ -151,6 +156,7 @@ class AnomalyCode(StrEnum):
         return {
             AnomalyCode.DUPLICATE: "Pointage déjà enregistré il y a quelques instants.",
             AnomalyCode.MISSING_PAIR: "Il manque un pointage sur cette journée.",
+            AnomalyCode.URGENT_EXIT: "Sortie rapprochée confirmée.",
             AnomalyCode.OUT_OF_RANGE: "Pointage en dehors des heures d'ouverture.",
             AnomalyCode.FACE_MISMATCH: "Le visage ne correspond pas au badge présenté.",
             AnomalyCode.BADGE_REVOKED: "Ce badge a été désactivé.",

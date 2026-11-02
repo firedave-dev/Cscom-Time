@@ -1,0 +1,5 @@
+# Optional dependencies for the central API service and its HTTP tests.
+-r requirements.txt
+fastapi>=0.115,<1
+uvicorn>=0.34,<1
+httpx>=0.28,<1

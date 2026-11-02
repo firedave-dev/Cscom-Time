@@ -11,7 +11,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QCloseEvent, QKeyEvent
 from PyQt6.QtWidgets import QInputDialog, QLineEdit, QMainWindow, QMessageBox
 
-from cscom.core.enums import AuditCategory, Role, Severity
+from cscom.core.enums import AuditCategory, Role, Severity, SyncStatus
 from cscom.core.security.passwords import verify_password
 from cscom.data.database import transaction
 from cscom.data.repositories.audit_repo import AuditEntry, AuditRepository
@@ -26,6 +26,7 @@ class KioskWindow(QMainWindow):
         super().__init__()
         self.ctx = context
         self.signed_out = False
+        self._sync_blocked = False
 
         self.setWindowTitle("CSCOM Socoura — Pointage")
         self.view = PunchView(context)
@@ -39,8 +40,33 @@ class KioskWindow(QMainWindow):
         """Le kiosque produit les pointages : il doit les envoyer lui-même."""
         from cscom.sync.manager import SyncManager
 
-        self.sync = SyncManager(self.ctx.write, self)
+        self.sync = SyncManager(
+            self.ctx.write, self, user_token=self.ctx.api_user_token
+        )
+        self.sync.stateChanged.connect(self._on_sync_state)
         self.sync.start()
+
+    def _on_sync_state(self, snapshot) -> None:
+        if snapshot.status is SyncStatus.BLOCKED and not self._sync_blocked:
+            self._sync_blocked = True
+            self.view.stop()
+            self.view.setEnabled(False)
+            QMessageBox.critical(
+                self,
+                "Poste non approuvé",
+                "L'API centrale a révoqué ou ne reconnaît pas ce poste. "
+                "Les pointages locaux sont suspendus. Contactez l'administration "
+                "puis redémarrez l'application avec le code de réactivation.",
+            )
+        elif self._sync_blocked and snapshot.status is SyncStatus.SYNCING:
+            self._sync_blocked = False
+            self.view.setEnabled(True)
+            self.view.start()
+            QMessageBox.information(
+                self,
+                "Poste réactivé",
+                "L'API centrale a de nouveau approuvé ce poste.",
+            )
 
     # --- Sortie protégée -----------------------------------------------------
 

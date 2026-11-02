@@ -3,22 +3,21 @@
 Tout se passe dans un fil séparé — connexion, envoi, réception, webhooks.
 L'agent au poste de pointage ne doit jamais attendre après le réseau.
 
-**Le coût d'un cycle, et pourquoi il est découpé.** Un cycle complet demande
-27 aller-retours réseau : ouverture de connexion, ping, vérification du poste,
-23 lectures de collection, un envoi. Sur une liaison à 200 ms de latence, cela
-fait plus de cinq secondes de latence pure. Le faire toutes les secondes
-saturerait la liaison sans rien accélérer.
+**Le coût d'un cycle, et pourquoi il est découpé.** Un cycle complet passe par
+l'API centrale : vérification du poste, lectures des collections et envoi des
+modifications. Sur une liaison lente, ces requêtes occupent déjà plusieurs
+secondes. Le faire toutes les secondes saturerait la liaison sans rien accélérer.
 
 Trois décisions règlent le problème :
 
-1. **La connexion reste ouverte.** La rouvrir à chaque cycle imposait une
-   poignée de main TLS complète — le poste le plus coûteux du cycle, pour rien.
+1. **La session HTTP reste ouverte.** `requests.Session` réutilise ses
+   connexions TLS pendant la synchronisation.
 2. **L'envoi est déclenché par l'écriture**, pas par l'horloge. Un pointage
    part dans la seconde. Quand rien ne bouge, il ne part rien : le contrôle
    « y a-t-il quelque chose à envoyer ? » est une lecture SQLite locale,
    gratuite.
 3. **La réception garde son rythme**, plus rapproché qu'avant mais régulier :
-   c'est elle qui coûte les 23 lectures, et personne n'attend après elle.
+   personne n'attend après elle.
 """
 
 from __future__ import annotations
@@ -35,8 +34,8 @@ from cscom.data import schema
 from cscom.data.database import connection, transaction
 from cscom.data.repositories.base_repo import WriteContext
 from cscom.sync import pulse
-from cscom.sync.backend import MongoBackend, SyncBackend
-from cscom.sync.connectivity import is_online
+from cscom.sync.api_backend import ApiBackend
+from cscom.sync.backend import SyncBackend
 from cscom.sync.engine import SyncEngine, count_conflicts
 
 # Attente maximale avant de reconsidérer la situation. Un envoi demandé
@@ -76,13 +75,19 @@ class SyncManager(QThread):
 
     stateChanged = pyqtSignal(object)  # SyncSnapshot
 
-    def __init__(self, write_context: WriteContext, parent=None) -> None:
+    def __init__(
+        self, write_context: WriteContext, parent=None, *, user_token: str | None = None
+    ) -> None:
         super().__init__(parent)
         self.ctx = write_context
+        self._user_token = user_token
         self._running = False
         self._failures = 0
 
         self._backend: SyncBackend | None = None
+        self._backend_url: str | None = None
+        self._backend_token: str | None = None
+        self._backend_user_token: str | None = None
         self._elapsed_since_pull = 0.0
         self._elapsed_since_device_check = 0.0
         self._device_ok = True
@@ -133,8 +138,9 @@ class SyncManager(QThread):
             self._flush_discord()
             return
 
-        uri = self._uri()
-        if not uri:
+        api_url, token = self._api_settings()
+        if not api_url:
+            self._disconnect()
             # Sans adresse configurée, l'application fonctionne en local et
             # conserve tout : ce n'est pas une panne, c'est un état normal.
             self._emit(
@@ -144,7 +150,7 @@ class SyncManager(QThread):
             self._elapsed_since_pull = 0.0
             return
 
-        backend = self._connect(uri)
+        backend = self._connect(api_url, token, self._user_token)
         if backend is None:
             self._emit(SyncStatus.OFFLINE, pending, conflicts, "pas de connexion")
             self._flush_discord()
@@ -161,9 +167,20 @@ class SyncManager(QThread):
 
         try:
             with transaction() as conn:
-                report = (
-                    engine.run_cycle(conn) if due_for_pull else engine.push_only(conn)
-                )
+                if self._user_token:
+                    report = (
+                        engine.run_cycle(conn) if due_for_pull else engine.push_only(conn)
+                    )
+                elif due_for_pull:
+                    report = engine.pull_only(conn)
+                else:
+                    self._emit(
+                        SyncStatus.OFFLINE,
+                        pending,
+                        conflicts,
+                        "session centrale absente ; modifications conservées localement",
+                    )
+                    return
         except Exception as error:
             self._disconnect()
             self._failures += 1
@@ -179,10 +196,19 @@ class SyncManager(QThread):
         self._failures = 0
         pending, conflicts = self._counts()
 
+        if report.failures:
+            self._elapsed_since_device_check = DEVICE_CHECK_SECONDS
+            if not self._check_device(backend):
+                self._emit(
+                    SyncStatus.BLOCKED, pending, conflicts, "ce poste n'est pas approuvé"
+                )
+                return
+
         if conflicts:
             self._emit(SyncStatus.CONFLICT, pending, conflicts)
-        elif report.errors:
-            self._emit(SyncStatus.OFFLINE, pending, conflicts, report.errors[0][:70])
+        elif report.errors or report.failures:
+            detail = report.errors[0][:70] if report.errors else report.summary()
+            self._emit(SyncStatus.OFFLINE, pending, conflicts, detail)
         else:
             self._emit(SyncStatus.SYNCED, pending, conflicts, report.summary())
 
@@ -190,28 +216,38 @@ class SyncManager(QThread):
 
     # --- Connexion persistante -----------------------------------------------
 
-    def _connect(self, uri: str) -> SyncBackend | None:
-        """Rend la connexion en cours, ou en ouvre une.
-
-        Garder le client vivant évite une poignée de main TLS par cycle. Le
-        pilote MongoDB gère lui-même sa réserve de connexions et sa
-        reconnexion ; on ne le referme qu'en cas d'erreur franche.
-        """
+    def _connect(
+        self, api_url: str, token: str | None, user_token: str | None
+    ) -> SyncBackend | None:
+        """Rend la session API en cours, ou en ouvre une."""
+        if self._backend is not None and (
+            self._backend_url != api_url.rstrip("/")
+            or self._backend_token != token
+            or self._backend_user_token != user_token
+        ):
+            self._disconnect()
         if self._backend is not None:
             return self._backend
 
-        if not is_online():
-            return None
-
         try:
-            backend = MongoBackend(uri)
+            from cscom.config.secrets import get_store
+
+            backend = ApiBackend(
+                api_url,
+                token,
+                user_token=user_token,
+                user_tokens=get_store().api_user_tokens(api_url),
+            )
             if not backend.ping():
                 backend.close()
                 return None
-        except Exception:
+        except (OSError, ValueError):
             return None
 
         self._backend = backend
+        self._backend_url = api_url.rstrip("/")
+        self._backend_token = token
+        self._backend_user_token = user_token
         self._elapsed_since_device_check = DEVICE_CHECK_SECONDS  # vérifier tout de suite
         return backend
 
@@ -221,6 +257,9 @@ class SyncManager(QThread):
                 self._backend.close()
             finally:
                 self._backend = None
+                self._backend_url = None
+                self._backend_token = None
+                self._backend_user_token = None
 
     def _check_device(self, backend: SyncBackend) -> bool:
         """Approbation du poste, revérifiée de loin en loin.
@@ -235,9 +274,7 @@ class SyncManager(QThread):
 
         self._elapsed_since_device_check = 0.0
         status = backend.device_status(self.ctx.device_uuid)
-        # Un poste absent de la base centrale n'a pas encore été activé : on ne
-        # bloque pas pour autant, l'activation se fait à l'installation.
-        self._device_ok = status in (None, "APPROVED")
+        self._device_ok = status == "APPROVED"
         return self._device_ok
 
     # --- Discord -------------------------------------------------------------
@@ -315,13 +352,11 @@ class SyncManager(QThread):
         pending, conflicts = self._counts()
         self._emit(SyncStatus.OFFLINE, pending, conflicts, "démarrage")
 
-    def _uri(self) -> str | None:
+    def _api_settings(self) -> tuple[str | None, str | None]:
         from cscom.config.secrets import get_store
 
-        try:
-            return get_store().mongo_uri()
-        except Exception:
-            return None
+        store = get_store()
+        return store.api_url(), store.device_token()
 
     @property
     def backoff_delay(self) -> float:

@@ -10,10 +10,12 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -53,15 +55,23 @@ class BadgeDialog(QDialog):
         self._last_pdf: Path | None = None
 
         self.setWindowTitle("Badge de l'employé")
-        self.setMinimumSize(560, 600)
+        self.setMinimumSize(520, 460)
         self.setObjectName("Root")
 
-        self._layout = QVBoxLayout(self)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget()
+        self._layout = QVBoxLayout(content)
         self._layout.setContentsMargins(26, 22, 26, 20)
         self._layout.setSpacing(14)
 
         self._build()
         self._reload()
+        scroll.setWidget(content)
+        root.addWidget(scroll)
 
     def _build(self) -> None:
         self.title = QLabel()
@@ -77,7 +87,7 @@ class BadgeDialog(QDialog):
 
         self.qr_label = QLabel()
         self.qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.qr_label.setMinimumHeight(240)
+        self.qr_label.setMinimumHeight(160)
         body.addWidget(self.qr_label)
 
         self.status_row = QHBoxLayout()
