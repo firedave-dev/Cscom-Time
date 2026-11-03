@@ -14,11 +14,13 @@ Trois niveaux de résolution, décrits dans docs/03-mongodb-sync.md §3 :
 
 from __future__ import annotations
 
+import base64
 import json
 from dataclasses import dataclass, field
 
 from sqlalchemy import insert, select, update
 from sqlalchemy.engine import Connection
+from sqlalchemy.exc import IntegrityError
 
 from cscom.core.clock import utc_iso
 from cscom.core.enums import AuditCategory, OutboxStatus, Severity
@@ -31,6 +33,7 @@ from cscom.sync.backend import (
     SYNC_ORDER,
     RemoteDocument,
     SyncBackend,
+    encode_pull_cursor,
 )
 
 PULL_BATCH = 400
@@ -45,11 +48,12 @@ class SyncReport:
     pulled: int = 0
     conflicts: int = 0
     failures: int = 0
+    deferred: int = 0
     errors: list[str] = field(default_factory=list)
 
     @property
     def did_something(self) -> bool:
-        return bool(self.pushed or self.pulled or self.conflicts)
+        return bool(self.pushed or self.pulled or self.conflicts or self.deferred)
 
     def summary(self) -> str:
         if not self.did_something and not self.errors:
@@ -63,6 +67,8 @@ class SyncReport:
             parts.append(f"{self.conflicts} conflit(s)")
         if self.failures:
             parts.append(f"{self.failures} écriture(s) refusée(s)")
+        if self.deferred:
+            parts.append(f"{self.deferred} document(s) en attente de dépendance")
         if self.errors:
             parts.append(f"{len(self.errors)} erreur(s)")
         return " · ".join(parts) or "Rien à synchroniser."
@@ -90,6 +96,7 @@ class SyncEngine:
                 report.errors.append(f"{table} (réception) : {exc}")
                 report.failures += 1
 
+        self._retry_deferred(conn, report)
         try:
             self._push_pending(conn, report)
         except Exception as exc:
@@ -122,6 +129,7 @@ class SyncEngine:
             except Exception as exc:
                 report.errors.append(f"{table} (réception) : {exc}")
                 report.failures += 1
+        self._retry_deferred(conn, report)
         return report
 
     # --- Tirage --------------------------------------------------------------
@@ -129,35 +137,205 @@ class SyncEngine:
     def _pull_table(self, conn: Connection, table: str, report: SyncReport) -> None:
         cursor = self._cursor(conn, table)
         documents = self.backend.pull(table, cursor, PULL_BATCH)
-        if not documents:
-            return
-
-        applied_cursor = cursor
         for document in documents:
-            # Chaque document est isolé. Sans cela, un seul enregistrement
-            # malformé venu d'un poste plus récent — ou violant une contrainte
-            # que ce poste connaît et pas l'autre — bloquerait toute la
-            # collection, définitivement et sans bruit, puisque le curseur
-            # cesserait d'avancer.
+            self._stage_document(conn, document)
+
+        if documents:
+            last = documents[-1]
+            self._save_cursor(
+                conn, table, encode_pull_cursor(last.server_updated_at, last.uuid)
+            )
+
+        self._process_inbox(conn, report, collection=table)
+
+    def replay_rejected(
+        self, conn: Connection, collection: str, entity_uuid: str
+    ) -> SyncReport:
+        """Explicitly re-fetch and retry one rejected source document."""
+        return self._replay_source_document(
+            conn, collection, entity_uuid, require_rejection=True
+        )
+
+    def replay_dependency(
+        self, conn: Connection, collection: str, entity_uuid: str
+    ) -> SyncReport:
+        """Explicitly fetch one known parent whose cursor may already have passed."""
+        return self._replay_source_document(
+            conn, collection, entity_uuid, require_rejection=False
+        )
+
+    def _replay_source_document(
+        self,
+        conn: Connection,
+        collection: str,
+        entity_uuid: str,
+        *,
+        require_rejection: bool,
+    ) -> SyncReport:
+        if collection not in SYNC_ORDER:
+            raise ValueError(f"Collection de synchronisation inconnue : {collection}")
+        if require_rejection:
+            self._require_known_rejection(conn, collection, entity_uuid)
+
+        document = self.backend.fetch_document(collection, entity_uuid)
+        if document is None:
+            raise LookupError(
+                f"Le document central {collection}/{entity_uuid} n'existe plus."
+            )
+        if document.table != collection or document.uuid != entity_uuid:
+            raise ValueError("Le backend a retourné un document différent de la cible demandée.")
+        self._stage_document(conn, document)
+        conn.execute(
+            update(schema.sync_inbox)
+            .where(
+                schema.sync_inbox.c.collection == collection,
+                schema.sync_inbox.c.entity_uuid == entity_uuid,
+                schema.sync_inbox.c.server_updated_at == document.server_updated_at,
+                schema.sync_inbox.c.hlc == document.hlc,
+            )
+            .values(
+                status="PENDING",
+                last_error=None,
+                payload_json=_serialize_document(document),
+                updated_at=utc_iso(),
+            )
+        )
+        report = SyncReport()
+        self._process_inbox(conn, report, collection=collection)
+        self._retry_deferred(conn, report)
+        return report
+
+    def _require_known_rejection(
+        self, conn: Connection, collection: str, entity_uuid: str
+    ) -> None:
+        inbox_rejection = conn.execute(
+            select(schema.sync_inbox.c.id)
+            .where(
+                schema.sync_inbox.c.collection == collection,
+                schema.sync_inbox.c.entity_uuid == entity_uuid,
+                schema.sync_inbox.c.status == "REJECTED",
+            )
+            .limit(1)
+        ).first()
+        historical_rejection = conn.execute(
+            select(schema.audit_logs.c.uuid)
+            .where(
+                schema.audit_logs.c.action == "sync.document_rejected",
+                schema.audit_logs.c.entity_type == collection,
+                schema.audit_logs.c.entity_uuid == entity_uuid,
+            )
+            .limit(1)
+        ).first()
+        if inbox_rejection is None and historical_rejection is None:
+            raise LookupError(
+                f"Aucun rejet connu pour {collection}/{entity_uuid}."
+            )
+
+    def _stage_document(self, conn: Connection, document: RemoteDocument) -> None:
+        key = (
+            schema.sync_inbox.c.collection == document.table,
+            schema.sync_inbox.c.entity_uuid == document.uuid,
+            schema.sync_inbox.c.server_updated_at == document.server_updated_at,
+            schema.sync_inbox.c.hlc == document.hlc,
+        )
+        existing = conn.execute(
+            select(schema.sync_inbox.c.id).where(*key)
+        ).scalar_one_or_none()
+        if existing is not None:
+            return
+        now = utc_iso()
+        conn.execute(
+            insert(schema.sync_inbox),
+            {
+                "collection": document.table,
+                "entity_uuid": document.uuid,
+                "server_updated_at": document.server_updated_at,
+                "hlc": document.hlc,
+                "payload_json": _serialize_document(document),
+                "status": "PENDING",
+                "attempts": 0,
+                "last_error": None,
+                "first_seen_at": now,
+                "updated_at": now,
+            },
+        )
+
+    def _process_inbox(
+        self, conn: Connection, report: SyncReport, *, collection: str | None = None
+    ) -> int:
+        statement = (
+            select(schema.sync_inbox)
+            .where(schema.sync_inbox.c.status.in_(("PENDING", "DEFERRED")))
+            .order_by(schema.sync_inbox.c.collection, schema.sync_inbox.c.id)
+        )
+        if collection is not None:
+            statement = statement.where(schema.sync_inbox.c.collection == collection)
+
+        progressed = 0
+        for row in conn.execute(statement).all():
+            document = _document_from_inbox(row)
             try:
                 with conn.begin_nested():
                     outcome = self._apply_remote(conn, document)
             except Exception as exc:
                 report.failures += 1
-                report.errors.append(f"{table}/{document.uuid} : {exc}")
+                safe_error = _safe_error(exc)
+                report.errors.append(f"{row.collection}/{row.entity_uuid} : {safe_error}")
                 self._log_rejected(conn, document, exc)
                 outcome = "rejected"
+                error = safe_error
+            else:
+                missing = self._missing_foreign_keys(conn, document)
+                error = (
+                    "Références étrangères en attente : " + ", ".join(missing)
+                    if outcome == "deferred"
+                    else None
+                )
 
-            if outcome == "conflict":
-                report.conflicts += 1
-            elif outcome == "applied":
+            next_status = {
+                "applied": "APPLIED",
+                "skipped": "APPLIED",
+                "conflict": "CONFLICT",
+                "deferred": "DEFERRED",
+                "rejected": "REJECTED",
+            }[outcome]
+            if outcome == "applied":
                 report.pulled += 1
+            elif outcome == "conflict":
+                report.conflicts += 1
 
-            # Le curseur avance même sur un document rejeté : le signalement
-            # est au journal, et on ne veut pas rester coincé sur lui.
-            applied_cursor = document.server_updated_at
+            conn.execute(
+                update(schema.sync_inbox)
+                .where(schema.sync_inbox.c.id == row.id)
+                .values(
+                    status=next_status,
+                    attempts=schema.sync_inbox.c.attempts + 1,
+                    last_error=error,
+                    payload_json=(
+                        "{}" if next_status in {"APPLIED", "CONFLICT"} else row.payload_json
+                    ),
+                    updated_at=utc_iso(),
+                )
+            )
+            if next_status != "DEFERRED":
+                progressed += 1
+        return progressed
 
-        self._save_cursor(conn, table, applied_cursor)
+    def _retry_deferred(self, conn: Connection, report: SyncReport) -> None:
+        while True:
+            progressed = 0
+            for table in SYNC_ORDER:
+                progressed += self._process_inbox(conn, report, collection=table)
+            if not progressed:
+                break
+
+        from sqlalchemy import func
+
+        report.deferred = conn.execute(
+            select(func.count())
+            .select_from(schema.sync_inbox)
+            .where(schema.sync_inbox.c.status == "DEFERRED")
+        ).scalar_one()
 
     def _resolve_matricule_clash(
         self, conn: Connection, document: RemoteDocument, values: dict
@@ -227,29 +405,44 @@ class SyncEngine:
                 severity=Severity.ERROR,
                 entity_type=document.table,
                 entity_uuid=document.uuid,
-                details={"error": str(error)[:400], "hlc": document.hlc},
+                details={"error": _safe_error(error), "hlc": document.hlc},
             ),
         )
 
     def _apply_remote(self, conn: Connection, document: RemoteDocument) -> str:
         table = _table_of(document.table)
         if table is None:
-            return "skipped"
+            raise ValueError(f"Collection locale inconnue : {document.table}")
 
         local = conn.execute(
             select(table).where(table.c.uuid == document.uuid)
         ).one_or_none()
 
         values = _to_local(document, table)
+        remote_hlc = document.hlc or ""
+
+        if local is not None:
+            local_hlc = getattr(local, "updated_at", "") or ""
+            if remote_hlc == local_hlc:
+                return _restore_optional_foreign_keys(conn, table, local, values)
+            if remote_hlc <= local_hlc:
+                return "skipped"
+
+        missing_required, missing_optional = _foreign_key_gaps(conn, table, values)
+        if missing_required:
+            return "deferred"
 
         if local is None:
             if document.table == "employees":
                 self._resolve_matricule_clash(conn, document, values)
-            conn.execute(insert(table), {"uuid": document.uuid, **values})
-            return "applied"
+            insert_values = dict(values)
+            for column_name, _target in missing_optional:
+                insert_values[column_name] = None
+            conn.execute(insert(table), {"uuid": document.uuid, **insert_values})
+            return "deferred" if missing_optional else "applied"
 
-        local_hlc = getattr(local, "updated_at", "") or ""
-        remote_hlc = document.hlc or ""
+        if missing_optional:
+            return "deferred"
 
         if document.table in APPEND_ONLY:
             # Un fait déjà connu n'a pas à être réécrit.
@@ -258,7 +451,9 @@ class SyncEngine:
         if remote_hlc <= local_hlc:
             return "skipped"
 
-        if document.table in MANUAL_RESOLUTION and _materially_differs(local, values):
+        if (
+            document.table in MANUAL_RESOLUTION or _has_pending_local_write(conn, document)
+        ) and _materially_differs(local, values):
             self._record_conflict(conn, document, local, values)
             # On applique quand même le distant : tous les postes doivent
             # afficher la même chose en attendant l'arbitrage.
@@ -267,6 +462,20 @@ class SyncEngine:
 
         conn.execute(update(table).where(table.c.uuid == document.uuid).values(**values))
         return "applied"
+
+    def _missing_foreign_keys(
+        self, conn: Connection, document: RemoteDocument
+    ) -> list[str]:
+        table = _table_of(document.table)
+        if table is None:
+            return [f"collection inconnue: {document.table}"]
+        required, optional = _foreign_key_gaps(
+            conn, table, _to_local(document, table)
+        )
+        return [
+            f"{column}={value}"
+            for column, value in (*required, *optional)
+        ]
 
     def _record_conflict(
         self, conn: Connection, document: RemoteDocument, local, values: dict
@@ -494,6 +703,122 @@ def _year_of(matricule: str) -> int:
 
 def _table_of(name: str):
     return schema.metadata.tables.get(name)
+
+
+def _document_from_inbox(row) -> RemoteDocument:
+    payload = json.loads(row.payload_json, object_hook=_json_object_hook)
+    return RemoteDocument(
+        table=row.collection,
+        uuid=row.entity_uuid,
+        data=payload["data"],
+        hlc=row.hlc,
+        server_updated_at=row.server_updated_at,
+        deleted=bool(payload.get("deleted", False)),
+    )
+
+
+def _safe_error(error: Exception) -> str:
+    if isinstance(error, IntegrityError):
+        return "La base locale a refusé la contrainte du document distant."
+    message = str(error).split("[SQL:", 1)[0].strip()
+    return f"{type(error).__name__}: {message[:200]}"
+
+
+def _serialize_document(document: RemoteDocument) -> str:
+    return json.dumps(
+        {"data": document.data, "deleted": document.deleted},
+        ensure_ascii=False,
+        default=_json_default,
+    )
+
+
+def _json_default(value):
+    from datetime import datetime
+
+    if isinstance(value, bytes):
+        return {"__b64__": base64.b64encode(value).decode("ascii")}
+    if isinstance(value, datetime):
+        return value.isoformat()
+    raise TypeError(f"Valeur non sérialisable dans l'inbox : {type(value).__name__}")
+
+
+def _json_object_hook(value: dict):
+    if set(value) == {"__b64__"} and isinstance(value["__b64__"], str):
+        return base64.b64decode(value["__b64__"], validate=True)
+    return value
+
+
+def _foreign_key_gaps(
+    conn: Connection, table, values: dict
+) -> tuple[list[tuple[str, object]], list[tuple[str, object]]]:
+    required: list[tuple[str, object]] = []
+    optional: list[tuple[str, object]] = []
+    for foreign_key in table.foreign_keys:
+        column_name = foreign_key.parent.name
+        reference = values.get(column_name)
+        if reference is None:
+            continue
+        target_column = foreign_key.column
+        exists = conn.execute(
+            select(target_column).where(target_column == reference)
+        ).first()
+        if exists is None:
+            gap = (column_name, reference)
+            (optional if foreign_key.parent.nullable else required).append(gap)
+    return required, optional
+
+
+def _has_pending_local_write(conn: Connection, document: RemoteDocument) -> bool:
+    return (
+        conn.execute(
+            select(schema.sync_outbox.c.id)
+            .where(
+                schema.sync_outbox.c.entity_table == document.table,
+                schema.sync_outbox.c.entity_uuid == document.uuid,
+                schema.sync_outbox.c.status.in_(
+                    (
+                        OutboxStatus.PENDING.value,
+                        OutboxStatus.FAILED.value,
+                        OutboxStatus.IN_FLIGHT.value,
+                    )
+                ),
+            )
+            .limit(1)
+        ).first()
+        is not None
+    )
+
+
+def _restore_optional_foreign_keys(
+    conn: Connection, table, local, values: dict
+) -> str:
+    updates = {}
+    unresolved = False
+    for foreign_key in table.foreign_keys:
+        column_name = foreign_key.parent.name
+        reference = values.get(column_name)
+        if not foreign_key.parent.nullable or reference is None:
+            continue
+        if getattr(local, column_name) is not None:
+            continue
+        target_column = foreign_key.column
+        exists = conn.execute(
+            select(target_column).where(target_column == reference)
+        ).first()
+        if exists is None:
+            unresolved = True
+        else:
+            updates[column_name] = reference
+
+    if updates:
+        conn.execute(
+            update(table)
+            .where(table.c.uuid == local.uuid)
+            .values(**updates)
+        )
+    if unresolved:
+        return "deferred"
+    return "applied" if updates else "skipped"
 
 
 def _to_local(document: RemoteDocument, table) -> dict:

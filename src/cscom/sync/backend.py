@@ -10,30 +10,34 @@ impossibles et les envois rejouables sans risque.
 
 from __future__ import annotations
 
+import base64
+import binascii
+import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from cscom.core.security.activation import secret_digest
 
 ORG_DOCUMENT_ID = "cscom-socoura"
 
-# Ordre imposé par les clés étrangères : un employé ne peut pas arriver avant
-# son service. Le tirage suit cet ordre, l'envoi aussi.
+# Parents before dependants. Deferred documents are retried after every pull
+# pass, which also resolves nullable employee-manager cycles.
 SYNC_ORDER: tuple[str, ...] = (
     "devices",
-    "users",
     "services",
     "positions",
     "work_schedules",
     "work_schedule_days",
+    "leave_types",
+    "shift_types",
     "employees",
+    "users",
     "employee_badges",
     "face_encodings",
     "employee_schedules",
     "holidays",
-    "leave_types",
-    "shift_types",
     "leave_requests",
     "leave_ledger",
     "absences",
@@ -105,7 +109,11 @@ class SyncBackend(ABC):
 
     @abstractmethod
     def pull(self, table: str, cursor: str | None, limit: int) -> list[RemoteDocument]:
-        """Documents modifiés depuis ``cursor``, triés par date serveur."""
+        """Documents after an opaque, deterministic server cursor."""
+
+    @abstractmethod
+    def fetch_document(self, table: str, uuid: str) -> RemoteDocument | None:
+        """Fetch one source document for an explicitly requested replay."""
 
     @abstractmethod
     def push(self, table: str, uuid: str, payload: dict[str, Any], hlc: str) -> PushResult:
@@ -213,19 +221,32 @@ class MongoBackend(SyncBackend):
 
     def pull(self, table: str, cursor: str | None, limit: int) -> list[RemoteDocument]:
         query: dict[str, Any] = {}
+        sort: list[tuple[str, int]] = [("serverUpdatedAt", 1), ("_id", 1)]
         if cursor:
-            from datetime import datetime
-
-            try:
-                cursor_value = datetime.fromisoformat(cursor.replace("Z", "+00:00"))
-            except ValueError:
-                cursor_value = cursor
-            query["serverUpdatedAt"] = {"$gt": cursor_value}
+            decoded = decode_pull_cursor(cursor)
+            if decoded is None:
+                # Legacy cursors only stored a timestamp. Inclusive retrieval
+                # recovers documents sharing that timestamp during upgrade.
+                cursor_value = _parse_server_timestamp(cursor)
+                query["serverUpdatedAt"] = {"$gte": cursor_value}
+            else:
+                timestamp, uuid = decoded
+                if timestamp:
+                    cursor_value = _parse_server_timestamp(timestamp)
+                    query["$or"] = [
+                        {"serverUpdatedAt": {"$gt": cursor_value}},
+                        {"serverUpdatedAt": cursor_value, "_id": {"$gt": uuid}},
+                    ]
+                else:
+                    query["$or"] = [
+                        {"serverUpdatedAt": None, "_id": {"$gt": uuid}},
+                        {"serverUpdatedAt": {"$gt": None}},
+                    ]
 
         documents = (
             self._db[table]
             .find(query)
-            .sort("serverUpdatedAt", 1)
+            .sort(sort)
             .limit(limit)
         )
         return [
@@ -234,11 +255,14 @@ class MongoBackend(SyncBackend):
                 uuid=str(document["_id"]),
                 data=document,
                 hlc=document.get("hlc", ""),
-                server_updated_at=str(document.get("serverUpdatedAt", "")),
+                server_updated_at=_server_timestamp(document.get("serverUpdatedAt")),
                 deleted=document.get("deletedAt") is not None,
             )
             for document in documents
         ]
+
+    def fetch_document(self, table: str, uuid: str) -> RemoteDocument | None:
+        return self._fetch(table, uuid)
 
     # --- Écriture ------------------------------------------------------------
 
@@ -300,10 +324,7 @@ class MongoBackend(SyncBackend):
             return written
 
     def _fetch(self, table: str, uuid: str) -> RemoteDocument | None:
-        try:
-            document = self._db[table].find_one({"_id": uuid})
-        except Exception:
-            return None
+        document = self._db[table].find_one({"_id": uuid})
         if document is None:
             return None
         return RemoteDocument(
@@ -311,9 +332,50 @@ class MongoBackend(SyncBackend):
             uuid=uuid,
             data=document,
             hlc=document.get("hlc", ""),
-            server_updated_at=str(document.get("serverUpdatedAt", "")),
+            server_updated_at=_server_timestamp(document.get("serverUpdatedAt")),
             deleted=document.get("deletedAt") is not None,
         )
 
     def close(self) -> None:
         self._client.close()
+
+
+_CURSOR_PREFIX = "v2:"
+
+
+def encode_pull_cursor(server_updated_at: str, uuid: str) -> str:
+    payload = json.dumps([server_updated_at, uuid], separators=(",", ":")).encode("utf-8")
+    return _CURSOR_PREFIX + base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def decode_pull_cursor(cursor: str) -> tuple[str, str] | None:
+    if not cursor.startswith(_CURSOR_PREFIX):
+        return None
+    encoded = cursor[len(_CURSOR_PREFIX) :]
+    try:
+        raw = base64.b64decode(
+            encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True
+        )
+        value = json.loads(raw)
+    except (ValueError, binascii.Error) as error:
+        raise ValueError("Curseur de synchronisation invalide.") from error
+    if (
+        not isinstance(value, list)
+        or len(value) != 2
+        or not isinstance(value[0], str)
+        or not isinstance(value[1], str)
+        or not value[1]
+    ):
+        raise ValueError("Curseur de synchronisation invalide.")
+    return value[0], value[1]
+
+
+def _server_timestamp(value: Any) -> str:
+    return "" if value is None else str(value)
+
+
+def _parse_server_timestamp(value: str) -> datetime:
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise ValueError("Horodatage de curseur invalide.") from error

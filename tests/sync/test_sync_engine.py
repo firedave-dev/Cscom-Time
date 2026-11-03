@@ -19,7 +19,13 @@ from cscom.services.auth_service import AuthService
 from cscom.services.bootstrap_service import BootstrapService
 from cscom.services.context import AppContext
 from cscom.services.employee_service import EmployeeForm, EmployeeService
-from cscom.sync.backend import PushResult, RemoteDocument, SyncBackend
+from cscom.sync.backend import (
+    PushResult,
+    RemoteDocument,
+    SyncBackend,
+    decode_pull_cursor,
+    encode_pull_cursor,
+)
 from cscom.sync.engine import SyncEngine, count_conflicts, pending_conflicts, resolve_conflict
 
 
@@ -50,10 +56,19 @@ class FakeBackend(SyncBackend):
     def pull(self, table: str, cursor: str | None, limit: int) -> list[RemoteDocument]:
         documents = sorted(
             self.store.get(table, {}).values(),
-            key=lambda item: item["serverUpdatedAt"],
+            key=lambda item: (item["serverUpdatedAt"], item["_id"]),
         )
         if cursor:
-            documents = [d for d in documents if d["serverUpdatedAt"] > cursor]
+            decoded = decode_pull_cursor(cursor)
+            if decoded is None:
+                documents = [d for d in documents if d["serverUpdatedAt"] >= cursor]
+            else:
+                timestamp, uuid = decoded
+                documents = [
+                    d
+                    for d in documents
+                    if (d["serverUpdatedAt"], d["_id"]) > (timestamp, uuid)
+                ]
         return [
             RemoteDocument(
                 table=table,
@@ -65,6 +80,19 @@ class FakeBackend(SyncBackend):
             )
             for document in documents[:limit]
         ]
+
+    def fetch_document(self, table: str, uuid: str) -> RemoteDocument | None:
+        document = self.store.get(table, {}).get(uuid)
+        if document is None:
+            return None
+        return RemoteDocument(
+            table=table,
+            uuid=uuid,
+            data=document,
+            hlc=document.get("hlc", ""),
+            server_updated_at=document["serverUpdatedAt"],
+            deleted=document.get("deletedAt") is not None,
+        )
 
     def push(self, table: str, uuid: str, payload: dict, hlc: str) -> PushResult:
         self.push_calls += 1
@@ -361,8 +389,14 @@ def test_conflicting_leave_decision_goes_to_manual_arbitration(synced) -> None:
     with connection() as conn:
         assert count_conflicts(conn) >= 1
         conflicts = pending_conflicts(conn)
+        inbox_status = conn.execute(
+            select(schema.sync_inbox.c.status).where(
+                schema.sync_inbox.c.entity_uuid == "leave-conflit"
+            )
+        ).scalar_one()
     assert conflicts[0].entity_table == "leave_requests"
     assert "status" in conflicts[0].conflict_fields
+    assert inbox_status == "CONFLICT"
 
 
 def test_remote_version_is_applied_while_awaiting_arbitration(synced) -> None:
@@ -404,6 +438,29 @@ def test_remote_version_is_applied_while_awaiting_arbitration(synced) -> None:
             )
         ).one()
     assert row.status == "REJECTED"
+
+
+def test_remote_employee_does_not_silently_replace_pending_local_edits(synced) -> None:
+    _context, backend, engine, employee_uuid = synced
+    backend.seed(
+        "employees",
+        employee_uuid,
+        {"phone": "+223 70 00 00 01"},
+        hlc="9999999999999:0002:remote",
+    )
+
+    with transaction() as conn:
+        report = engine.pull_only(conn)
+    with connection() as conn:
+        employee = conn.execute(
+            select(schema.employees).where(schema.employees.c.uuid == employee_uuid)
+        ).one()
+        conflict = pending_conflicts(conn)[0]
+
+    assert report.conflicts >= 1
+    assert employee.phone == "+223 70 00 00 01"
+    assert conflict.entity_table == "employees"
+    assert '"phone": null' in conflict.local_json
 
 
 def test_keeping_the_local_version_restores_it_and_requeues_it(synced) -> None:
@@ -657,7 +714,7 @@ def test_one_malformed_remote_record_does_not_block_its_collection(synced) -> No
 
 
 def test_the_cursor_moves_past_a_rejected_record(synced) -> None:
-    """Sinon la collection resterait bloquée sur le même document à chaque cycle."""
+    """Un rejet reste récupérable même si le curseur poursuit les suivants."""
     context, backend, engine, employee_uuid = synced
 
     with connection() as conn:
@@ -687,6 +744,383 @@ def test_the_cursor_moves_past_a_rejected_record(synced) -> None:
 
     assert first.failures >= 1
     assert second.failures == 0, "le second cycle ne doit plus buter sur le même document"
+    with connection() as conn:
+        rejected = conn.execute(
+            select(schema.sync_inbox).where(
+                schema.sync_inbox.c.entity_uuid == "leave-bloquant"
+            )
+        ).one()
+    assert rejected.status == "REJECTED"
+    assert rejected.payload_json
+
+
+def test_staged_document_survives_interruption_before_application(synced) -> None:
+    _context, backend, engine, _employee_uuid = synced
+    backend.seed(
+        "holidays",
+        "holiday-interruption",
+        {
+            "holiday_date": "2026-12-25",
+            "label": "Noël",
+            "created_at": "2026-01-01T00:00:00Z",
+        },
+        hlc="9999999999993:0001:autre-poste",
+    )
+    document = backend.fetch_document("holidays", "holiday-interruption")
+    assert document is not None
+
+    with transaction() as conn:
+        engine._stage_document(conn, document)
+        engine._save_cursor(
+            conn,
+            "holidays",
+            encode_pull_cursor(document.server_updated_at, document.uuid),
+        )
+
+    with transaction() as conn:
+        report = engine.pull_only(conn)
+    with connection() as conn:
+        holiday = conn.execute(
+            select(schema.holidays).where(schema.holidays.c.uuid == "holiday-interruption")
+        ).one_or_none()
+
+    assert report.pulled == 1
+    assert holiday is not None
+    assert holiday.label == "Noël"
+
+
+def test_employee_with_missing_nullable_service_is_relinked_after_parent_arrives(
+    synced,
+) -> None:
+    _context, backend, engine, _employee_uuid = synced
+    service_uuid = "service-arrives-later"
+    backend.seed(
+        "employees",
+        "employee-waiting-for-service",
+        {
+            "matricule": "CSC-2099-888",
+            "last_name": "Traoré",
+            "first_name": "Mariam",
+            "hire_date": "2024-03-01",
+            "service_uuid": service_uuid,
+            "status": "ACTIVE",
+            "created_at": "2026-01-01T00:00:00Z",
+        },
+        hlc="9999999999994:0001:autre-poste",
+    )
+
+    with transaction() as conn:
+        first = engine.pull_only(conn)
+    with connection() as conn:
+        waiting = conn.execute(
+            select(schema.employees).where(
+                schema.employees.c.uuid == "employee-waiting-for-service"
+            )
+        ).one()
+        inbox = conn.execute(
+            select(schema.sync_inbox).where(
+                schema.sync_inbox.c.entity_uuid == "employee-waiting-for-service"
+            )
+        ).one()
+
+    assert waiting.service_uuid is None
+    assert inbox.status == "DEFERRED"
+    assert first.deferred >= 1
+
+    backend.seed(
+        "services",
+        service_uuid,
+        {
+            "code": "LATER",
+            "name": "Service arrivé ensuite",
+            "created_at": "2026-01-01T00:00:00Z",
+        },
+        hlc="9999999999995:0001:autre-poste",
+    )
+    with transaction() as conn:
+        second = engine.pull_only(conn)
+    with connection() as conn:
+        relinked = conn.execute(
+            select(schema.employees.c.service_uuid).where(
+                schema.employees.c.uuid == "employee-waiting-for-service"
+            )
+        ).scalar_one()
+        final_status = conn.execute(
+            select(schema.sync_inbox.c.status).where(
+                schema.sync_inbox.c.entity_uuid == "employee-waiting-for-service"
+            )
+        ).scalar_one()
+
+    assert relinked == service_uuid
+    assert final_status == "APPLIED"
+    assert second.deferred == 0
+
+
+def test_employee_manager_cycle_is_relinked_after_both_rows_arrive(synced) -> None:
+    _context, backend, engine, _employee_uuid = synced
+    backend.seed(
+        "employees",
+        "manager-cycle-a",
+        {
+            "matricule": "CSC-2099-891",
+            "last_name": "A",
+            "first_name": "Cycle",
+            "hire_date": "2024-03-01",
+            "manager_uuid": "manager-cycle-b",
+            "status": "ACTIVE",
+            "created_at": "2026-01-01T00:00:00Z",
+        },
+        hlc="9999999999994:0002:remote",
+    )
+    backend.seed(
+        "employees",
+        "manager-cycle-b",
+        {
+            "matricule": "CSC-2099-892",
+            "last_name": "B",
+            "first_name": "Cycle",
+            "hire_date": "2024-03-01",
+            "manager_uuid": "manager-cycle-a",
+            "status": "ACTIVE",
+            "created_at": "2026-01-01T00:00:00Z",
+        },
+        hlc="9999999999994:0003:remote",
+    )
+
+    with transaction() as conn:
+        report = engine.pull_only(conn)
+    with connection() as conn:
+        rows = conn.execute(
+            select(schema.employees.c.uuid, schema.employees.c.manager_uuid).where(
+                schema.employees.c.uuid.in_(("manager-cycle-a", "manager-cycle-b"))
+            )
+        ).all()
+
+    assert report.deferred == 0
+    assert {row.uuid: row.manager_uuid for row in rows} == {
+        "manager-cycle-a": "manager-cycle-b",
+        "manager-cycle-b": "manager-cycle-a",
+    }
+
+
+def test_dependency_can_be_targeted_after_its_collection_cursor_passed(synced) -> None:
+    _context, backend, engine, _employee_uuid = synced
+    backend.seed(
+        "services",
+        "service-cursor-passed",
+        {
+            "code": "RECOVERY",
+            "name": "Service récupéré",
+            "created_at": "2026-01-01T00:00:00Z",
+        },
+        hlc="9999999999995:0002:remote",
+    )
+    document = backend.fetch_document("services", "service-cursor-passed")
+    assert document is not None
+
+    with transaction() as conn:
+        engine._save_cursor(
+            conn,
+            "services",
+            encode_pull_cursor(document.server_updated_at, document.uuid),
+        )
+        report = engine.replay_dependency(conn, "services", document.uuid)
+    with connection() as conn:
+        service = conn.execute(
+            select(schema.services).where(
+                schema.services.c.uuid == "service-cursor-passed"
+            )
+        ).one_or_none()
+
+    assert report.pulled == 1
+    assert service is not None
+    assert service.name == "Service récupéré"
+
+
+def test_required_employee_reference_is_replayed_after_employee_arrives(synced) -> None:
+    _context, backend, engine, _employee_uuid = synced
+    missing_employee = "employee-for-delayed-punch"
+    backend.seed(
+        "attendance_events",
+        "punch-waiting-for-employee",
+        {
+            "employee_uuid": missing_employee,
+            "device_uuid": "device-central",
+            "work_date": "2026-01-02",
+            "event_type": "IN",
+            "event_time": "2026-01-02T08:00:00Z",
+            "local_time": "2026-01-02T08:00:00",
+            "method": "QR_ONLY",
+            "status": "VALID",
+            "created_at": "2026-01-01T00:00:00Z",
+        },
+        hlc="9999999999996:0001:autre-poste",
+    )
+
+    with transaction() as conn:
+        first = engine.pull_only(conn)
+    with connection() as conn:
+        assert conn.execute(
+            select(schema.attendance_events.c.uuid).where(
+                schema.attendance_events.c.uuid == "punch-waiting-for-employee"
+            )
+        ).one_or_none() is None
+        assert conn.execute(
+            select(schema.sync_inbox.c.status).where(
+                schema.sync_inbox.c.entity_uuid == "punch-waiting-for-employee"
+            )
+        ).scalar_one() == "DEFERRED"
+    assert first.deferred >= 1
+
+    backend.seed(
+        "employees",
+        missing_employee,
+        {
+            "matricule": "CSC-2099-889",
+            "last_name": "Coulibaly",
+            "first_name": "Seydou",
+            "hire_date": "2024-03-01",
+            "status": "ACTIVE",
+            "created_at": "2026-01-01T00:00:00Z",
+        },
+        hlc="9999999999997:0001:autre-poste",
+    )
+    with transaction() as conn:
+        engine.pull_only(conn)
+    with connection() as conn:
+        event = conn.execute(
+            select(schema.attendance_events).where(
+                schema.attendance_events.c.uuid == "punch-waiting-for-employee"
+            )
+        ).one_or_none()
+    assert event is not None
+    assert event.employee_uuid == missing_employee
+
+
+def test_equal_timestamp_pages_are_stable_and_duplicate_safe(synced) -> None:
+    _context, backend, engine, _employee_uuid = synced
+    timestamp = "2026-02-01T00:00:00+00:00"
+    total = 405
+    for index in range(total):
+        uuid = f"holiday-tie-{index:04d}"
+        backend.seed(
+            "holidays",
+            uuid,
+            {
+                "holiday_date": f"2099-{index:04d}",
+                "label": uuid,
+                "created_at": "2026-01-01T00:00:00Z",
+            },
+            hlc=f"{index + 1:012d}:0001:remote",
+        )
+        backend.store["holidays"][uuid]["serverUpdatedAt"] = timestamp
+
+    with transaction() as conn:
+        first = engine.pull_only(conn)
+    with transaction() as conn:
+        second = engine.pull_only(conn)
+    with transaction() as conn:
+        third = engine.pull_only(conn)
+    with connection() as conn:
+        count = conn.execute(
+            select(schema.holidays.c.uuid).where(
+                schema.holidays.c.uuid.like("holiday-tie-%")
+            )
+        ).all()
+
+    assert first.pulled == 400
+    assert second.pulled == 5
+    assert third.pulled == 0
+    assert len(count) == total
+
+
+def test_explicit_replay_fetches_and_applies_a_corrected_rejection(synced) -> None:
+    _context, backend, engine, _employee_uuid = synced
+    backend.seed(
+        "employees",
+        "employee-replay",
+        {
+            "matricule": "CSC-2099-890",
+            "first_name": "Fatoumata",
+            "hire_date": "2024-03-01",
+            "status": "ACTIVE",
+            "created_at": "2026-01-01T00:00:00Z",
+        },
+        hlc="9999999999998:0001:autre-poste",
+    )
+    with transaction() as conn:
+        rejected = engine.pull_only(conn)
+    assert rejected.failures >= 1
+    with transaction() as conn:
+        conn.execute(
+            schema.sync_inbox.delete().where(
+                schema.sync_inbox.c.entity_uuid == "employee-replay"
+            )
+        )
+
+    source = backend.store["employees"]["employee-replay"]
+    source["last_name"] = "Diarra"
+    source["hlc"] = "9999999999999:0001:autre-poste"
+    source["serverUpdatedAt"] = backend._tick()
+    with transaction() as conn:
+        replay = engine.replay_rejected(conn, "employees", "employee-replay")
+    with connection() as conn:
+        employee = conn.execute(
+            select(schema.employees).where(schema.employees.c.uuid == "employee-replay")
+        ).one_or_none()
+
+    assert replay.pulled == 1
+    assert employee is not None
+    assert employee.last_name == "Diarra"
+
+
+def test_face_encoding_bytes_survive_durable_inbox(synced) -> None:
+    _context, backend, engine, employee_uuid = synced
+    expected_cipher = b"\x00\x01\x80face-cipher"
+    backend.seed(
+        "face_encodings",
+        "face-encoding-inbox",
+        {
+            "employee_uuid": employee_uuid,
+            "engine": "test-engine",
+            "model_version": "1",
+            "dimensions": 2,
+            "encoding_cipher": expected_cipher,
+            "encoding_nonce": b"nonce",
+            "encoding_tag": b"tag",
+            "key_id": "test-key",
+            "captured_at": "2026-01-01T00:00:00Z",
+            "created_at": "2026-01-01T00:00:00Z",
+        },
+        hlc="9999999999997:0002:autre-poste",
+    )
+
+    with transaction() as conn:
+        report = engine.pull_only(conn)
+    with connection() as conn:
+        encoding = conn.execute(
+            select(schema.face_encodings).where(
+                schema.face_encodings.c.uuid == "face-encoding-inbox"
+            )
+        ).one_or_none()
+
+    assert report.failures == 0
+    assert encoding is not None
+    assert encoding.encoding_cipher == expected_cipher
+
+
+def test_sync_order_places_each_remote_foreign_key_parent_first() -> None:
+    from cscom.sync.backend import SYNC_ORDER
+
+    positions = {table: index for index, table in enumerate(SYNC_ORDER)}
+    for table_name in SYNC_ORDER:
+        table = schema.metadata.tables[table_name]
+        for foreign_key in table.foreign_keys:
+            parent = foreign_key.column.table.name
+            if parent in positions and parent != table_name:
+                assert positions[parent] < positions[table_name], (
+                    f"{parent} doit être tiré avant {table_name}"
+                )
 
 
 def test_two_offline_stations_can_create_the_same_matricule(synced) -> None:

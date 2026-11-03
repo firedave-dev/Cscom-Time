@@ -97,10 +97,10 @@ structurellement impossibles.
 }
 ```
 
-`serverUpdatedAt` est la clé de voûte du pull incrémental : chaque poste retient le
-dernier `serverUpdatedAt` reçu par collection et redemande `> curseur`. Il est posé par
-`$currentDate` côté serveur → **immunisé contre les horloges déréglées des postes**
-(fréquent sur un PC de brousse dont la pile CMOS est morte).
+`serverUpdatedAt` est posé par le serveur. Le curseur courant est composite
+(`serverUpdatedAt`, `_id`) et trié de façon stable, pour ne pas sauter deux documents
+partageant le même horodatage. Les anciens curseurs date seule sont relus de façon
+inclusive lors de la transition.
 
 ### 2.2 Liste des collections
 
@@ -134,7 +134,8 @@ dernier `serverUpdatedAt` reçu par collection et redemande `> curseur`. Il est 
 | `sync_conflicts_log` | — | append-only | — |
 
 **Non synchronisées** (purement locales) : `attendance_days` (recalculable),
-`user_sessions`, `sync_outbox`, `sync_state`, `discord_outbox`, `schema_migrations`.
+`user_sessions`, `sync_outbox`, `sync_state`, `sync_inbox`, `sync_conflicts`,
+`discord_outbox`, `schema_migrations`.
 
 ### 2.3 Documents particuliers
 
@@ -297,9 +298,11 @@ Toutes les 60 s (ou sur retour réseau, ou sur action manuelle) :
  2. HANDSHAKE      lecture org_config -> vérif schemaVersion + minAppVersion
                    mise à jour devices.lastSeenAt
  3. PULL           pour chaque collection, par ordre de dépendance :
-                   find({serverUpdatedAt: {$gt: curseur}}).sort(...).limit(500)
-                   -> application locale selon le niveau 1/2/3
-                   -> avance du curseur SEULEMENT si le lot est appliqué en entier
+                   tri stable (serverUpdatedAt, _id), lots de 400
+                   -> persistance transactionnelle du document dans sync_inbox
+                   -> avancement du curseur après staging durable du lot
+                   -> application idempotente ; références manquantes = DEFERRED
+                   -> rejeu des différés après l'arrivée de leurs parents
  4. PUSH           lecture de sync_outbox par lots de 200
                    -> bulkWrite ordonné, upsert conditionnel :
                       updateOne({_id, hlc: {$lt: nouveauHlc}}, {...}, {upsert:true})
@@ -309,16 +312,21 @@ Toutes les 60 s (ou sur retour réseau, ou sur action manuelle) :
  7. SIGNAL UI      SyncManager émet syncStateChanged -> le badge se met à jour
 ```
 
-Ordre de pull imposé par les clés étrangères :
-`org_config → devices → users → services → positions → work_schedules →
-work_schedule_days → employees → employee_badges → face_encodings →
-employee_schedules → holidays → leave_types → shift_types → leave_requests →
-leave_ledger → absences → shift_assignments → attendance_events → incidents →
-alerts → audit_logs`
+Ordre de pull des collections distantes :
+`devices → services → positions → work_schedules → work_schedule_days →
+leave_types → shift_types → employees → users → employee_badges →
+face_encodings → employee_schedules → holidays → leave_requests → leave_ledger →
+absences → shift_assignments → shift_swap_requests → attendance_events →
+incidents → alerts → attachments → audit_logs`
 
-**Robustesse** : tout est repris en `try/except` par collection. Une collection en
-échec n'empêche pas les autres. Backoff exponentiel : 1 min, 2, 5, 15, 30, 60 min max.
-Le nombre d'éléments en attente est **toujours** affiché à l'utilisateur.
+`sync_inbox` conserve le document source, son horodatage/HLC, le nombre de tentatives
+et son état (`PENDING`, `DEFERRED`, `APPLIED`, `CONFLICT` ou `REJECTED`). Un rejet
+permanent est conservé et audité ; une clé étrangère absente reste différée. Les
+références optionnelles manquantes sont temporairement laissées à `NULL` puis
+restaurées quand leur parent arrive, y compris les références cycliques de responsable.
+Une récupération ciblée relit une seule source via `GET /v1/sync/{table}/{uuid}` avec
+le jeton de poste existant ; elle n'est jamais déclenchée automatiquement. Déployer
+l'API qui comprend le curseur composite avant de mettre à jour les clients.
 
 ### 3.4 Cas limites traités explicitement
 
@@ -331,7 +339,36 @@ Le nombre d'éléments en attente est **toujours** affiché à l'utilisateur.
 | Poste volé / perdu | `devices.status = "REVOKED"` → blocage au prochain démarrage |
 | Base locale corrompue | restauration depuis `backups/` puis re-pull complet (curseurs remis à zéro) |
 | Nouveau poste installé | bootstrap complet : pull intégral, pas d'outbox |
+| Document distant rejeté | charge utile conservée dans `sync_inbox` ; reprise explicite par collection et UUID après correction de la cause |
+| Parent distant absent | document `DEFERRED`, sans perte ni saut ; nouvelle tentative après import du parent |
+| Plusieurs documents au même horodatage | ordre secondaire `_id` et curseur composite, sans trou entre lots |
 | Conflit non résolu depuis 7 jours | alerte `CRITICAL` + Discord rouge quotidien |
+
+### 3.5 Reprise contrôlée d'un rejet historique
+
+Les rejets consignés avant l'introduction de `sync_inbox` ne contiennent pas le
+document source complet. Après sauvegarde et essai sur une copie isolée :
+
+1. Relever dans `audit_logs` la collection et l'UUID exacts de chaque
+   `sync.document_rejected`, sans déplacer ni réinitialiser de curseur.
+2. Corriger la cause (parent absent, schéma/valeur invalide ou collision) sur la
+   source autorisée, ou faire résoudre la collision par un responsable.
+3. Vérifier que les parents ont été reçus. Si le curseur d'une collection parente
+   est déjà passé, appeler explicitement
+   `SyncEngine.replay_dependency(conn, parent_collection, parent_uuid)` pour
+   importer uniquement cette source, puis appeler
+   `SyncEngine.replay_rejected(conn, collection, uuid)` pour chaque rejet confirmé.
+   Ces opérations lisent un seul document par l'API authentifiée du poste et
+   l'enregistrent/rejouent dans l'inbox ; elles ne poussent rien vers MongoDB.
+4. Examiner le rapport et l'état inbox. `APPLIED` termine le rejeu,
+   `DEFERRED` attend un parent, `CONFLICT` demande un arbitrage, et `REJECTED`
+   conserve la cause pour analyse. Ne pas supprimer ces entrées manuellement.
+
+La charge utile des rejets/différés reste dans la base locale jusqu'à résolution ;
+les charges des documents appliqués ou enregistrés en conflit sont effacées de
+l'inbox après application (les données de conflit restent dans `sync_conflicts`).
+Cette charge locale doit donc rester couverte par les mêmes contrôles d'accès et
+sauvegardes que la base du poste.
 
 ---
 

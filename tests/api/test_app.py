@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from cscom.api.app import _public_data, create_app
 from cscom.core.security.activation import secret_digest
 from cscom.core.security.passwords import hash_password
-from cscom.sync.backend import PushResult
+from cscom.sync.backend import PushResult, RemoteDocument
 
 
 class _Devices:
@@ -172,6 +172,20 @@ class _Backend:
 
     def push(self, _table: str, _uuid: str, _payload: dict, _hlc: str) -> PushResult:
         return PushResult(applied=True)
+
+    def fetch_document(self, table: str, uuid: str) -> RemoteDocument | None:
+        collection = self._db.get(table)
+        document = collection.find_one({"_id": uuid}) if collection else None
+        if document is None:
+            return None
+        return RemoteDocument(
+            table=table,
+            uuid=uuid,
+            data=document,
+            hlc=document.get("hlc", ""),
+            server_updated_at=document.get("serverUpdatedAt", ""),
+            deleted=document.get("deletedAt") is not None,
+        )
 
 
 def _activate(client: TestClient) -> dict[str, str]:
@@ -417,6 +431,29 @@ def test_bulk_sync_route_accepts_append_only_events_with_user_session() -> None:
 
     assert response.status_code == 200
     assert response.json() == {"inserted": 2}
+
+
+def test_targeted_sync_read_requires_device_auth_and_returns_one_document() -> None:
+    backend = _Backend()
+    backend._db["employees"] = _Collection()
+    backend._db["employees"].insert_one(
+        {
+            "_id": "employee-1",
+            "last_name": "Diarra",
+            "hlc": "0001",
+            "serverUpdatedAt": "2026-01-01T00:00:00Z",
+        }
+    )
+    client = TestClient(create_app(backend=backend))
+    headers = _activate(client)
+
+    denied = client.get("/v1/sync/employees/employee-1")
+    response = client.get("/v1/sync/employees/employee-1", headers=headers)
+
+    assert denied.status_code == 401
+    assert response.status_code == 200
+    assert response.json()["document"]["uuid"] == "employee-1"
+    assert response.json()["document"]["data"]["last_name"] == "Diarra"
 
 
 def test_sync_push_requires_an_active_user_session_and_checks_current_role() -> None:

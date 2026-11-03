@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any, cast
 
 import requests
 
 from cscom.sync.api_backend import ApiBackend
+from cscom.sync.backend import MongoBackend, encode_pull_cursor
 
 
 class _Response:
@@ -58,6 +60,94 @@ def test_user_authenticated_api_requests_send_the_separate_session_header() -> N
     assert session.headers == {
         "Authorization": "Bearer test-device-token",
         "X-CSCOM-User-Token": "test-user-session",
+    }
+
+
+def test_targeted_document_read_uses_existing_device_authentication() -> None:
+    session = _Session(
+        [
+            {
+                "document": {
+                    "table": "employees",
+                    "uuid": "employee/1",
+                    "data": {"last_name": "Diarra"},
+                    "hlc": "0001",
+                    "server_updated_at": "2026-01-01T00:00:00Z",
+                    "deleted": False,
+                }
+            }
+        ]
+    )
+    backend = ApiBackend(
+        "https://api.centre.example",
+        "test-device-token",
+        session=cast(requests.Session, session),
+    )
+
+    document = backend.fetch_document("employees", "employee/1")
+
+    assert document is not None
+    assert document.uuid == "employee/1"
+    assert document.data["last_name"] == "Diarra"
+    assert session.calls[0][0:2] == (
+        "GET",
+        "https://api.centre.example/v1/sync/employees/employee%2F1",
+    )
+    assert session.calls[0][2]["headers"] == session.headers
+
+
+def test_mongo_pull_uses_timestamp_and_uuid_as_stable_cursor() -> None:
+    class _Cursor:
+        def sort(self, fields):
+            self.fields = fields
+            return self
+
+        def limit(self, _limit):
+            return self
+
+        def __iter__(self):
+            return iter(())
+
+    class _Collection:
+        query = None
+        cursor = _Cursor()
+
+        def find(self, query):
+            self.query = query
+            return self.cursor
+
+    collection = _Collection()
+    backend = object.__new__(MongoBackend)
+    backend._db = {"employees": collection}
+
+    backend.pull(
+        "employees",
+        encode_pull_cursor("2026-01-01T00:00:00+00:00", "employee-1"),
+        25,
+    )
+
+    assert collection.query == {
+        "$or": [
+            {"serverUpdatedAt": {"$gt": datetime(2026, 1, 1, tzinfo=UTC)}},
+            {
+                "serverUpdatedAt": datetime(2026, 1, 1, tzinfo=UTC),
+                "_id": {"$gt": "employee-1"},
+            },
+        ]
+    }
+    assert collection.cursor.fields == [("serverUpdatedAt", 1), ("_id", 1)]
+
+    backend.pull("employees", "2026-01-01T00:00:00+00:00", 25)
+    assert collection.query == {
+        "serverUpdatedAt": {"$gte": datetime(2026, 1, 1, tzinfo=UTC)}
+    }
+
+    backend.pull("employees", encode_pull_cursor("", "employee-1"), 25)
+    assert collection.query == {
+        "$or": [
+            {"serverUpdatedAt": None, "_id": {"$gt": "employee-1"}},
+            {"serverUpdatedAt": {"$gt": None}},
+        ]
     }
 
 

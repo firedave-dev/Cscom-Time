@@ -477,6 +477,33 @@ def create_app(backend: MongoBackend | None = None) -> FastAPI:
             ]
         }
 
+    @app.get("/v1/sync/{table}/{entity_uuid}")
+    def fetch_sync_document(
+        table: str,
+        entity_uuid: str,
+        auth: tuple[MongoBackend, dict[str, Any]] = Depends(device_token),
+    ) -> dict[str, dict[str, Any] | None]:
+        backend, _device = auth
+        _validate_table(table)
+        try:
+            item = backend.fetch_document(table, entity_uuid)
+        except Exception as error:
+            raise HTTPException(
+                status_code=503, detail="Lecture centrale impossible."
+            ) from error
+        if item is None:
+            return {"document": None}
+        return {
+            "document": {
+                "table": item.table,
+                "uuid": item.uuid,
+                "data": _public_data(table, item.data),
+                "hlc": item.hlc,
+                "server_updated_at": item.server_updated_at,
+                "deleted": item.deleted,
+            }
+        }
+
     @app.post("/v1/sync/{table}/bulk")
     def insert_many(
         table: str,

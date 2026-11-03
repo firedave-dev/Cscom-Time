@@ -167,6 +167,20 @@ class ApiBackend(SyncBackend):
             for row in result["documents"]
         ]
 
+    def fetch_document(self, table: str, uuid: str) -> RemoteDocument | None:
+        result = self._request("GET", f"/v1/sync/{table}/{quote(uuid, safe='')}")
+        row = result.get("document")
+        if row is None:
+            return None
+        return RemoteDocument(
+            table=row["table"],
+            uuid=row["uuid"],
+            data=_decode_wire(row["data"]),
+            hlc=row["hlc"],
+            server_updated_at=row["server_updated_at"],
+            deleted=bool(row.get("deleted", False)),
+        )
+
     def push(self, table: str, uuid: str, payload: dict, hlc: str) -> PushResult:
         try:
             result = self._request(

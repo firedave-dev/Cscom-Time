@@ -112,7 +112,7 @@ def test_new_database_is_created_at_head(isolated_data_dir: Path) -> None:
 
     assert result.applied is True
     assert result.from_revision is None
-    assert result.to_revision == "0002_explicit_attendance_movements"
+    assert result.to_revision == "0003_durable_sync_inbox"
     assert result.backup_path is None
     assert migrator.current_revision(engine) == result.to_revision
 
@@ -158,7 +158,7 @@ def test_unversioned_known_legacy_database_migrates_without_data_loss(
         )
     engine.dispose()
     assert migrator.current_revision(database.create_db_engine(db_path)) == (
-        "0002_explicit_attendance_movements"
+        "0003_durable_sync_inbox"
     )
     assert config_path.read_text(encoding="utf-8") == ('{"device_uuid":"device-migration-test"}')
     assert {path: path.read_bytes() for path in secret_files} == secret_files
@@ -239,7 +239,7 @@ def test_revision_0001_migration_preserves_existing_rows(
     result = upgrade_to_head(database.create_db_engine(db_path))
 
     assert result.from_revision == "0001_socle_initial"
-    assert result.to_revision == "0002_explicit_attendance_movements"
+    assert result.to_revision == "0003_durable_sync_inbox"
     assert result.backup_path is not None
     assert database.check_sqlite_file(db_path)[0] is True
     with closing(sqlite3.connect(db_path)) as conn:
@@ -250,7 +250,7 @@ def test_revision_0001_migration_preserves_existing_rows(
         assert conn.execute("SELECT status FROM sync_outbox").fetchall() == [("PENDING",)]
 
 
-def test_revision_0002_is_a_no_op_and_keeps_new_movement_types(
+def test_revision_0002_adds_sync_inbox_and_keeps_new_movement_types(
     isolated_data_dir: Path,
 ) -> None:
     db_path = paths.db_path()
@@ -270,17 +270,58 @@ def test_revision_0002_is_a_no_op_and_keeps_new_movement_types(
             {"employee": _EMPLOYEE_UUID, "device": _DEVICE_UUID},
         )
     engine.dispose()
-    original_hash = _file_hash(db_path)
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("DROP TABLE sync_inbox")
+        conn.commit()
 
     result = upgrade_to_head(database.create_db_engine(db_path))
 
-    assert result.applied is False
-    assert result.backup_path is None
-    assert _file_hash(db_path) == original_hash
+    assert result.applied is True
+    assert result.backup_path is not None
+    assert migrator.current_revision(database.create_db_engine(db_path)) == (
+        "0003_durable_sync_inbox"
+    )
     with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute(
             "SELECT event_type FROM attendance_events ORDER BY uuid"
         ).fetchall() == [("IN",), ("RETURN",)]
+        assert conn.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='sync_inbox'"
+        ).fetchone() == (1,)
+
+
+def test_downgrade_refuses_to_drop_retained_inbox_documents(
+    isolated_data_dir: Path,
+) -> None:
+    engine = database.get_engine()
+    upgrade_to_head(engine)
+    with engine.begin() as conn:
+        conn.execute(
+            insert(schema.sync_inbox),
+            {
+                "collection": "employees",
+                "entity_uuid": "employee-retained",
+                "server_updated_at": "2026-01-01T00:00:00Z",
+                "hlc": "0001",
+                "payload_json": '{"data":{}}',
+                "status": "REJECTED",
+                "attempts": 1,
+                "first_seen_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+            },
+        )
+
+    config = Config()
+    config.set_main_option("script_location", str(paths.migrations_dir()))
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        with pytest.raises(RuntimeError, match="inbox documents are retained"):
+            command.downgrade(config, "0002_explicit_attendance_movements")
+
+    with engine.connect() as conn:
+        assert conn.execute(select(schema.sync_inbox.c.entity_uuid)).scalar_one() == (
+            "employee-retained"
+        )
 
 
 def test_failed_migration_leaves_original_database_unchanged(

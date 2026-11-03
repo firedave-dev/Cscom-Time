@@ -873,13 +873,41 @@ sync_state = Table(
     "sync_state",
     metadata,
     Column("collection", String(40), primary_key=True),
-    Column("last_pull_cursor", String(30)),
+    Column("last_pull_cursor", String(1024)),
     Column("last_pull_at", String(30)),
     Column("last_push_at", String(30)),
     Column("pending_count", Integer, nullable=False, server_default="0"),
     Column("last_error", Text),
     Column("updated_at", String(30), nullable=False),
 )
+
+sync_inbox = Table(
+    "sync_inbox",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("collection", String(40), nullable=False),
+    Column("entity_uuid", String(36), nullable=False),
+    Column("server_updated_at", String(40), nullable=False),
+    Column("hlc", String(60), nullable=False),
+    Column("payload_json", Text, nullable=False),
+    Column("status", String(12), nullable=False, server_default="PENDING"),
+    Column("attempts", Integer, nullable=False, server_default="0"),
+    Column("last_error", Text),
+    Column("first_seen_at", String(30), nullable=False),
+    Column("updated_at", String(30), nullable=False),
+    UniqueConstraint(
+        "collection",
+        "entity_uuid",
+        "server_updated_at",
+        "hlc",
+        name="ux_sync_inbox_version",
+    ),
+    CheckConstraint(
+        "status IN ('PENDING','DEFERRED','APPLIED','CONFLICT','REJECTED')",
+        name="ck_sync_inbox_status",
+    ),
+)
+Index("ix_sync_inbox_pending", sync_inbox.c.status, sync_inbox.c.collection, sync_inbox.c.id)
 
 sync_conflicts = Table(
     "sync_conflicts",
@@ -914,6 +942,7 @@ LOCAL_ONLY_TABLES: frozenset[str] = frozenset(
         "user_sessions",
         "sync_outbox",
         "sync_state",
+        "sync_inbox",
         "sync_conflicts",
         "discord_outbox",
         "permissions",
