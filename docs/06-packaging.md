@@ -9,8 +9,8 @@
 ```
 
 Le script enchaîne tout : vérifications, tests, PyInstaller, Inno Setup. Il
-s'arrête au premier problème avec un message explicite. Le résultat est
-`build\output\CSCOM-Socoura-Setup-1.0.0.exe`.
+s'arrête au premier problème avec un message explicite. Le résultat courant est
+`build\output\CSCOM-Socoura-Setup-1.1.0.exe`.
 
 Le reste de ce document explique ce qui se passe et comment intervenir quand
 quelque chose cloche.
@@ -100,15 +100,56 @@ pointage.
 
 ## 4. Mettre à jour une installation existante
 
-Relancer simplement le nouvel installeur par-dessus l'ancien. Il remplace les
-binaires et laisse les données intactes. Les migrations de base s'appliquent
-toutes seules au premier démarrage, après une sauvegarde automatique.
+Si l'ancienne installation a été faite avec le même `AppId`, en mode
+administrateur 64 bits, relancer le nouvel installeur dans le même répertoire
+remplace les binaires sans désinstallation préalable. `UsePreviousAppDir=yes`
+demande explicitement à Inno Setup de reprendre le dossier de l'installation
+existante. L'`AppId` est une identité persistante : ne pas le modifier.
+
+Les données de l'application restent dans `%PROGRAMDATA%\CSCOM`, hors du
+dossier remplacé. Avant la migration, CSCOM crée une sauvegarde SQLite avec
+l'API de sauvegarde cohérente avec WAL, vérifie son intégrité et prépare la
+migration sur une copie. Les tables, colonnes et lignes déjà présentes sont
+comparées avant de remplacer la base. Si une sauvegarde échoue, si une
+migration échoue ou si des données changent, l'application s'arrête sans
+remplacer la base d'origine.
+
+Une base sans révision Alembic n'est pas assimilée à une base neuve. Seules les
+structures correspondant exactement aux schémas connus de `0001` ou `0002`
+peuvent être marquées puis migrées. Une base inconnue, vide mais déjà créée,
+corrompue ou présentant une révision inconnue est refusée sans migration
+automatique ; sauvegarder l'installation et demander une analyse avant toute
+intervention manuelle.
 
 **Fermer l'application avant.** L'installeur refuse de continuer si elle
 tourne — le remplacement des fichiers échouerait à mi-chemin et laisserait une
 installation cassée. Ce contrôle repose sur un verrou nommé
 `CscomSocouraRunning`, posé par `config/single_instance.py` ; les deux noms
 doivent rester identiques.
+
+### Sauvegarde et restauration avant une mise à jour
+
+1. Fermer CSCOM sur toutes les sessions Windows et conserver l'ancien
+   installateur ainsi qu'une copie du dossier de programme.
+2. Créer une sauvegarde SQLite cohérente (depuis l'application, ou après arrêt
+   propre en utilisant SQLite Backup API), puis vérifier la copie avec
+   `PRAGMA integrity_check` (`ok`) et `PRAGMA foreign_key_check` (aucune ligne).
+3. Copier ensemble vers un support distinct le fichier `db\cscom.db`, ses
+   éventuels fichiers WAL/SHM si la copie a été faite à l'arrêt, `config.json`,
+   `vault\secrets.enc`, `vault\device.key`, ainsi que `backups`, `logs` et
+   `exports`. Calculer et conserver les empreintes SHA-256 des fichiers copiés.
+   Ne pas copier le coffre DPAPI vers un autre ordinateur.
+4. Après migration, comparer les nombres d'employés, mouvements, éléments
+   d'outbox et conflits avec les valeurs relevées avant l'opération, et vérifier
+   l'activation du poste.
+5. Pour revenir en arrière, arrêter immédiatement l'application. Préserver une
+   copie de la base post-migration, restaurer l'ancien dossier de programme et
+   remettre ensemble la base pré-migration, `config.json` et le coffre du même
+   poste. Les pointages saisis depuis la sauvegarde doivent être réconciliés
+   avant de reprendre l'activité ; ne jamais les écraser sans archivage.
+
+Pour un nouvel ordinateur, effectuer une activation distincte. La clé `device.key`
+est protégée par DPAPI et ne doit pas être transférée depuis l'ancien PC.
 
 ---
 
@@ -148,15 +189,19 @@ l'expiration du certificat, même pour les copies déjà distribuées.
 
 ---
 
-## 7. Changer le numéro de version
+## 7. Numéros de version
 
-Trois endroits, à garder d'accord :
+La version du client et le numéro de version du service API ont des rôles
+distincts. Pour une livraison cliente, garder ces valeurs alignées :
 
 | Fichier | Ligne |
 |---|---|
-| `src/cscom/constants.py` | `APP_VERSION = "1.0.0"` |
-| `build/installer.iss` | `#define AppVersion "1.0.0"` |
+| `pyproject.toml` | `project.version` |
+| `src/cscom/constants.py` | `APP_VERSION` |
+| `build/installer.iss` | `#define AppVersion` |
 | `build/version_info.txt` | `filevers` et `prodvers` |
 
-Le numéro apparaît dans le pied de page des PDF, dans les propriétés de
-l'exécutable, et dans la liste « Applications installées » de Windows.
+`src/cscom/api/app.py` versionne le service API indépendamment du client : ne
+pas changer cette valeur uniquement pour refléter une nouvelle version cliente.
+La version apparaît dans les propriétés de l'exécutable et dans la liste
+« Applications installées » de Windows.

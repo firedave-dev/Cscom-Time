@@ -19,7 +19,7 @@ from __future__ import annotations
 import shutil
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -95,18 +95,43 @@ def transaction() -> Iterator[Connection]:
 
 # --- Sauvegarde et intégrité -------------------------------------------------
 
-def backup_database(label: str = "auto") -> Path:
-    """Copie cohérente de la base, même pendant que l'application écrit.
 
-    ``VACUUM INTO`` est utilisé plutôt qu'une copie de fichier : la copie brute
-    d'une base en WAL produit un fichier tronqué, sans le contenu du journal.
+def backup_database(label: str = "auto", *, engine: Engine | None = None) -> Path:
+    """Crée et vérifie une copie cohérente de la base, y compris en mode WAL.
+
+    L'API de sauvegarde SQLite inclut les écritures validées présentes dans WAL,
+    contrairement à une copie brute du seul fichier principal.
     """
     paths.ensure_directories()
-    stamp = utc_now().strftime("%Y%m%d-%H%M%S")
+    stamp = utc_now().strftime("%Y%m%d-%H%M%S-%f")
     destination = paths.backups_dir() / f"cscom-{label}-{stamp}.db"
-    with connection() as conn:
-        conn.execute(text("VACUUM INTO :target"), {"target": str(destination)})
+    source_path = Path(engine.url.database).resolve() if engine else paths.db_path()
+    try:
+        with (
+            closing(sqlite3.connect(f"{source_path.as_uri()}?mode=ro", uri=True)) as source_db,
+            closing(sqlite3.connect(destination)) as target_db,
+        ):
+            source_db.backup(target_db)
+        healthy, message = check_sqlite_file(destination)
+        if not healthy:
+            raise RuntimeError(f"La sauvegarde SQLite est invalide : {message}")
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
     return destination
+
+
+def check_sqlite_file(path: Path) -> tuple[bool, str]:
+    """Vérifie l'intégrité physique et référentielle d'un fichier SQLite."""
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        integrity = [row[0] for row in conn.execute("PRAGMA integrity_check")]
+        if integrity != ["ok"]:
+            return False, "; ".join(integrity)
+        foreign_key_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if foreign_key_errors:
+            return False, f"{len(foreign_key_errors)} violation(s) de clé étrangère."
+    return True, "Base de données saine."
 
 
 def prune_backups(keep_days: int = 30) -> int:
@@ -134,9 +159,7 @@ def restore_database(backup_path: Path) -> None:
 
     current = paths.db_path()
     if current.exists():
-        safety = current.with_name(
-            f"cscom-avant-restauration-{datetime.now():%Y%m%d-%H%M%S}.db"
-        )
+        safety = current.with_name(f"cscom-avant-restauration-{datetime.now():%Y%m%d-%H%M%S}.db")
         shutil.move(str(current), str(safety))
     # Les fichiers annexes du WAL appartiennent à l'ancienne base : les laisser
     # en place corromprait la base restaurée.

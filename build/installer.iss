@@ -36,6 +36,7 @@ AppPublisher={#AppPublisher}
 VersionInfoVersion={#AppVersion}
 
 DefaultDirName={autopf}\CSCOM Socoura
+UsePreviousAppDir=yes
 DefaultGroupName=CSCOM Socoura
 DisableProgramGroupPage=yes
 DisableDirPage=no
