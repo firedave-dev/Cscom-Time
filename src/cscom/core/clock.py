@@ -88,6 +88,27 @@ def parse_hhmm(value: str) -> time:
 
 # --- Horloge logique hybride -------------------------------------------------
 
+def hlc_order_key(value: str | None) -> str:
+    """Rend comparables une date ISO et un HLC.
+
+    Une écriture locale date ``updated_at`` en ISO (« 2026-… »), un document
+    reçu en HLC (« 1787…:00000:poste »). Comparés tels quels, « 2026 » bat
+    toujours « 1787 » : un poste qui a modifié une ligne refuserait ensuite
+    toute version centrale, même bien plus récente. On ramène l'ISO à sa
+    milliseconde au format HLC ; à milliseconde égale, la version HLC (plus
+    longue) l'emporte, ce qui laisse passer la version centrale.
+    """
+    if not value:
+        return ""
+    if len(value) >= 11 and value[4] == "-" and value[10] == "T":
+        moment = parse_iso(value)
+        if moment is not None:
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=UTC)
+            return f"{int(moment.timestamp() * 1000):013d}:00000:"
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class HLCTimestamp:
     millis: int

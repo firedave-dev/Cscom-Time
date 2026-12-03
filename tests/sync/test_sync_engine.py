@@ -1206,3 +1206,48 @@ def test_an_employee_keeps_its_matricule_when_free(synced) -> None:
             select(schema.employees).where(schema.employees.c.uuid == "employe-libre")
         ).one()
     assert row.matricule == "CSC-2099-777"
+
+
+def test_newer_remote_wins_over_a_local_edit_dated_in_iso(synced) -> None:
+    """Une modification locale (datée en ISO) ne bloque pas une version centrale plus récente.
+
+    Les écritures locales datent ``updated_at`` en ISO (« 2026-… ») et la base
+    centrale en HLC (« 1796…:00000:… »). Comparées comme du texte, la date
+    locale gagnait toujours : le poste ignorait la version centrale à vie.
+    """
+    from datetime import timedelta
+
+    from sqlalchemy import update
+
+    from cscom.core.clock import utc_iso, utc_now
+
+    context, backend, engine, employee_uuid = synced
+
+    with transaction() as conn:
+        engine.run_cycle(conn)
+        conn.execute(
+            update(schema.employees)
+            .where(schema.employees.c.uuid == employee_uuid)
+            .values(updated_at=utc_iso(utc_now() - timedelta(minutes=5)))
+        )
+    with connection() as conn:
+        local = conn.execute(
+            select(schema.employees).where(schema.employees.c.uuid == employee_uuid)
+        ).one()
+
+    one_minute_ago = int((utc_now() - timedelta(minutes=1)).timestamp() * 1000)
+    backend.seed(
+        "employees",
+        employee_uuid,
+        {**{k: v for k, v in local._mapping.items() if k != "uuid"}, "phone": "+223 70 00 00 00"},
+        hlc=f"{one_minute_ago:013d}:00000:autre-poste",
+    )
+
+    with transaction() as conn:
+        engine.run_cycle(conn)
+
+    with connection() as conn:
+        after = conn.execute(
+            select(schema.employees).where(schema.employees.c.uuid == employee_uuid)
+        ).one()
+    assert after.phone == "+223 70 00 00 00"

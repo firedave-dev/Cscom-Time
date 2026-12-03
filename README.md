@@ -33,6 +33,12 @@ Les identifiants des trois comptes de base sont fixes : `pointage`,
 Les mots de passe ne sont conservés que hachés : ils sont irrécupérables. Il faut
 donc en générer de nouveaux.
 
+Pour les comptes `pointage` et `administration`, le compte développeur le fait
+depuis l'application : Administration → Comptes → « Réinitialiser le mot de
+passe… ». Le nouveau mot de passe est affiché une seule fois, envoyé aussitôt à
+l'API centrale et journalisé. Le mot de passe du compte `dev` lui-même ne se
+réinitialise qu'avec l'outil ci-dessous.
+
 ```powershell
 .\.venv\Scripts\python.exe tools\reinitialiser_mots_de_passe.py --liste   # voir les comptes
 .\.venv\Scripts\python.exe tools\reinitialiser_mots_de_passe.py           # les trois comptes

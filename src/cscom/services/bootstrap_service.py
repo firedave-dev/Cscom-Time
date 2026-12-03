@@ -194,12 +194,16 @@ class BootstrapService:
                     message="Poste relié à l'API centrale.",
                 )
 
-            # Référentiels d'abord : sans eux, les employés reçus n'auraient
-            # ni service ni horaire auxquels se rattacher.
-            seeded = seed_all(conn, year=date.today().year)
             self._register_device(conn, device_name, device_type)
 
+            # Base centrale d'abord : ses services, postes et horaires sont
+            # ceux auxquels les employés reçus sont rattachés. Créer les
+            # référentiels par défaut avant aurait produit des doublons aux
+            # identifiants propres à ce poste (« Maternité » ×2), et les
+            # employés reçus seraient restés sans service.
             report = SyncEngine(backend, self.ctx.write).pull_only(conn)
+            # Ne complète que ce que la base centrale n'a pas (codes absents).
+            seeded = seed_all(conn, year=date.today().year)
         finally:
             backend.close()
 

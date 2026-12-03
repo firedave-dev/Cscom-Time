@@ -229,11 +229,23 @@ class AuthService:
     ) -> tuple[bool, str]:
         """Réinitialisation par un administrateur système (compte développeur)."""
         self.ctx.require("user.reset_password")
+        current = self.ctx.user
+        if current is not None and current.uuid == target_uuid:
+            # Le développeur réinitialise les deux autres comptes. Son propre
+            # mot de passe se régénère hors de l'application
+            # (tools/reinitialiser_mots_de_passe.py) : sinon une session
+            # laissée ouverte suffirait à prendre le contrôle du compte.
+            return False, (
+                "Vous ne pouvez pas réinitialiser votre propre mot de passe ici."
+            )
+
         strength = check_strength(new_password)
         if not strength.ok:
             return False, strength.message
 
         target = self.users.require(conn, target_uuid)
+        if not target.is_active:
+            return False, f"Le compte « {target.username} » est désactivé."
         # Le nouveau mot de passe est définitif, comme celui qu'il remplace :
         # il n'y a plus de changement en self-service pour le rendre provisoire.
         self.users.set_password(conn, target_uuid, hash_password(new_password), must_change=False)
@@ -247,6 +259,11 @@ class AuthService:
             entity_uuid=target_uuid,
             entity_label=target.full_name,
         )
+        # Les autres postes se connectent via l'API centrale : le nouveau
+        # condensat doit y partir tout de suite, pas au prochain cycle.
+        from cscom.sync import pulse
+
+        pulse.request_push()
         return True, f"Mot de passe du compte « {target.username} » réinitialisé."
 
     def reset_password_generated(self, conn: Connection, target_uuid: str) -> str:
