@@ -22,7 +22,7 @@ from sqlalchemy import insert, select, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 
-from cscom.core.clock import utc_iso
+from cscom.core.clock import hlc_order_key, utc_iso
 from cscom.core.enums import AuditCategory, OutboxStatus, Severity
 from cscom.data import schema
 from cscom.data.repositories.audit_repo import AuditEntry, AuditRepository
@@ -425,7 +425,7 @@ class SyncEngine:
             local_hlc = getattr(local, "updated_at", "") or ""
             if remote_hlc == local_hlc:
                 return _restore_optional_foreign_keys(conn, table, local, values)
-            if remote_hlc <= local_hlc:
+            if hlc_order_key(remote_hlc) <= hlc_order_key(local_hlc):
                 return "skipped"
 
         missing_required, missing_optional = _foreign_key_gaps(conn, table, values)
@@ -448,7 +448,17 @@ class SyncEngine:
             # Un fait déjà connu n'a pas à être réécrit.
             return "skipped"
 
-        if remote_hlc <= local_hlc:
+        if hlc_order_key(remote_hlc) <= hlc_order_key(local_hlc):
+            return "skipped"
+
+        if not _materially_differs(local, values):
+            # Notre propre écriture qui revient du central : rien à appliquer,
+            # on adopte seulement son horodatage HLC.
+            conn.execute(
+                update(table)
+                .where(table.c.uuid == document.uuid)
+                .values(updated_at=values["updated_at"])
+            )
             return "skipped"
 
         if (

@@ -87,3 +87,15 @@ def test_utc_iso_is_always_suffixed_with_z() -> None:
 def test_parse_iso_tolerates_empty_values() -> None:
     assert parse_iso(None) is None
     assert parse_iso("") is None
+
+
+def test_iso_and_hlc_timestamps_compare_by_instant() -> None:
+    """Une écriture locale (ISO) ne doit pas bloquer une version centrale plus récente."""
+    from cscom.core.clock import hlc_order_key
+
+    local_write = "2026-12-03T12:46:14.223Z"
+    older_central = "1764000000000:00000:poste"  # novembre 2025
+    newer_central = "1796304549915:00000:seed"  # décembre 2026, plus tard
+    assert hlc_order_key(local_write) > hlc_order_key(older_central)
+    assert hlc_order_key(newer_central) > hlc_order_key(local_write)
+    assert hlc_order_key(None) == ""
