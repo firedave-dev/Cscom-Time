@@ -147,17 +147,20 @@ class AdminView(QWidget):
         layout.addWidget(card, 1)
 
         buttons = QHBoxLayout()
-        buttons.addWidget(
-            ghost_button("Réinitialiser le mot de passe…", self._reset_password)
-        )
+        if self.ctx.can("user.reset_password"):
+            buttons.addWidget(
+                ghost_button("Réinitialiser le mot de passe…", self._reset_password)
+            )
         buttons.addWidget(ghost_button("Activer / désactiver", self._toggle_account))
         buttons.addStretch()
         layout.addLayout(buttons)
 
         note = QLabel(
-            "Les trois comptes de base ne peuvent pas être supprimés. "
-            "Réinitialiser un mot de passe force son changement à la connexion "
-            "suivante, et l'opération est journalisée."
+            "Les trois comptes de base ne peuvent pas être supprimés. Le compte "
+            "développeur peut réinitialiser le mot de passe des comptes "
+            "« pointage » et « administration » : un nouveau mot de passe est "
+            "tiré au hasard, affiché une seule fois, envoyé à l'API centrale et "
+            "inscrit au journal d'audit."
         )
         note.setObjectName("Muted")
         note.setWordWrap(True)
@@ -822,12 +825,30 @@ class AdminView(QWidget):
         if account is None:
             notify(self, "Sélectionnez d'abord un compte.", "warning")
             return
+        if self.ctx.user is not None and account.uuid == self.ctx.user.uuid:
+            notify(
+                self,
+                "Votre propre mot de passe se réinitialise hors de l'application "
+                "(outil de maintenance).",
+                "warning",
+            )
+            return
+        if not account.is_active:
+            notify(self, "Ce compte est désactivé : réactivez-le d'abord.", "warning")
+            return
 
+        extra = ""
+        if get_store().api_url() and not self.ctx.api_user_token:
+            extra = (
+                "\n\nAttention : aucune session centrale n'est ouverte sur ce "
+                "poste. Le nouveau mot de passe ne vaudra que sur ce poste tant "
+                "qu'il n'aura pas été envoyé à l'API."
+            )
         answer = QMessageBox.question(
             self,
             "Réinitialiser le mot de passe",
-            f"Générer un nouveau mot de passe provisoire pour « {account.username} » ?\n\n"
-            "L'ancien cessera immédiatement de fonctionner.",
+            f"Générer un nouveau mot de passe pour « {account.username} » ?\n\n"
+            "L'ancien cessera immédiatement de fonctionner." + extra,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -1075,11 +1096,11 @@ class AdminView(QWidget):
 
 
 class _ShowPasswordDialog(QDialog):
-    """Affiche une seule fois un mot de passe provisoire."""
+    """Affiche une seule fois un mot de passe réinitialisé."""
 
     def __init__(self, username: str, password: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Nouveau mot de passe provisoire")
+        self.setWindowTitle("Nouveau mot de passe")
         self.setMinimumWidth(460)
         self.setObjectName("Root")
 
@@ -1087,13 +1108,13 @@ class _ShowPasswordDialog(QDialog):
         layout.setContentsMargins(26, 22, 26, 20)
         layout.setSpacing(12)
 
-        title = QLabel("Mot de passe provisoire")
+        title = QLabel("Nouveau mot de passe")
         title.setObjectName("PageTitle")
         layout.addWidget(title)
 
         warning = QLabel(
             "Notez-le maintenant : il ne sera plus jamais affiché. "
-            "Son titulaire devra le changer à la première connexion."
+            "Remettez-le en main propre au titulaire du compte."
         )
         warning.setObjectName("FieldError")
         warning.setWordWrap(True)

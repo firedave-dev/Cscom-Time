@@ -197,3 +197,62 @@ def test_the_dev_account_can_still_reset_a_password(context: AppContext) -> None
     assert fresh and fresh != passwords["ADMIN"]
     with transaction() as conn:
         assert AuthService(context).sign_in(conn, "administration", fresh).ok
+
+
+def test_the_dev_account_cannot_reset_its_own_password(context: AppContext) -> None:
+    """Le développeur gère les deux autres comptes, pas le sien."""
+    from cscom.core.enums import DeviceType as DT
+    from cscom.data.repositories.user_repo import UserRepository
+    from cscom.services.auth_service import AuthService
+    from cscom.services.bootstrap_service import BootstrapService
+
+    with transaction() as conn:
+        result = BootstrapService(context).initialise_locally(
+            conn, device_name="Poste", device_type=DT.ADMIN
+        )
+    passwords = {a.role.value: a.temporary_password for a in result.accounts}
+    with transaction() as conn:
+        AuthService(context).sign_in(conn, "dev", passwords["DEV"])
+        own = UserRepository(context.write).by_username(conn, "dev")
+
+    with transaction() as conn:
+        ok, _ = AuthService(context).reset_password(conn, own.uuid, "Xy7!kLm2#Qw9")
+
+    assert not ok
+    with transaction() as conn:
+        assert AuthService(context).sign_in(conn, "dev", passwords["DEV"]).ok
+
+
+def test_a_password_reset_is_queued_for_the_central_api(context: AppContext) -> None:
+    """Les autres postes se connectent via l'API : le nouveau condensat doit partir."""
+    from sqlalchemy import select
+
+    from cscom.core.enums import DeviceType as DT
+    from cscom.data import schema
+    from cscom.data.repositories.user_repo import UserRepository
+    from cscom.services.auth_service import AuthService
+    from cscom.services.bootstrap_service import BootstrapService
+    from cscom.sync import pulse
+
+    with transaction() as conn:
+        result = BootstrapService(context).initialise_locally(
+            conn, device_name="Poste", device_type=DT.ADMIN
+        )
+    passwords = {a.role.value: a.temporary_password for a in result.accounts}
+    with transaction() as conn:
+        AuthService(context).sign_in(conn, "dev", passwords["DEV"])
+        target = UserRepository(context.write).by_username(conn, "pointage")
+
+    pulse.clear()
+    with transaction() as conn:
+        AuthService(context).reset_password_generated(conn, target.uuid)
+        queued = conn.execute(
+            select(schema.sync_outbox.c.id).where(
+                schema.sync_outbox.c.entity_table == "users",
+                schema.sync_outbox.c.entity_uuid == target.uuid,
+                schema.sync_outbox.c.status == "PENDING",
+            )
+        ).first()
+
+    assert queued is not None
+    assert pulse.wait(0)
