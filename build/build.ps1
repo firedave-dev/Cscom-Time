@@ -106,7 +106,6 @@ Ok ("Executable produit ({0:N0} Mo)" -f $folderSize)
 # fonctionnait depuis les sources.
 $internal = Join-Path (Split-Path $exe) "_internal"
 $required = @(
-    "assets\2_clyde_animated.gif",
     "assets\images\etoile_de_vie.png",
     "assets\models\face_detection_yunet_2023mar.onnx",
     "assets\models\face_recognition_sface_2021dec.onnx",

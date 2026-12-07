@@ -10,7 +10,6 @@ from __future__ import annotations
 from PyQt6.QtCore import QDate
 from PyQt6.QtWidgets import (
     QCheckBox,
-    QDateEdit,
     QDialog,
     QHBoxLayout,
     QLabel,
@@ -24,6 +23,7 @@ from cscom.data.database import transaction
 from cscom.services.context import AppContext
 from cscom.services.employee_service import EmployeeService
 from cscom.ui.widgets.common import ghost_button, notify, primary_button
+from cscom.ui.widgets.date_picker import DatePicker
 
 
 class DeactivateDialog(QDialog):
@@ -60,7 +60,7 @@ class DeactivateDialog(QDialog):
         layout.addWidget(note)
 
         layout.addWidget(self._label("Date de départ"))
-        self.departure_date = QDateEdit(QDate.currentDate())
+        self.departure_date = DatePicker(QDate.currentDate())
         self.departure_date.setCalendarPopup(True)
         self.departure_date.setDisplayFormat("dd/MM/yyyy")
         layout.addWidget(self.departure_date)

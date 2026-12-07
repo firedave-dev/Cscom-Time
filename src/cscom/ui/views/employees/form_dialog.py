@@ -44,6 +44,7 @@ from cscom.data.repositories.employee_repo import (
 from cscom.services.context import AppContext
 from cscom.services.employee_service import EmployeeForm, EmployeeService
 from cscom.ui.widgets.common import ghost_button, notify, primary_button, separator
+from cscom.ui.widgets.date_picker import DatePicker
 
 _OTHER = "— Autre (saisir) —"
 _NONE = "— Non précisé —"
@@ -159,7 +160,7 @@ class EmployeeFormDialog(QDialog):
             self.gender.addItem(value.label, value.value)
         form.addRow("Sexe", self.gender)
 
-        self.birth_date = _optional_date()
+        self.birth_date = _optional_date(QDate.currentDate().addYears(-30))
         form.addRow("Date de naissance", self.birth_date)
 
         self.birth_place = QLineEdit()
@@ -221,7 +222,7 @@ class EmployeeFormDialog(QDialog):
         self.contract_type.currentIndexChanged.connect(self._on_contract_changed)
         form.addRow("Type de contrat", self.contract_type)
 
-        self.hire_date = QDateEdit(QDate.currentDate())
+        self.hire_date = DatePicker(QDate.currentDate())
         self.hire_date.setCalendarPopup(True)
         self.hire_date.setDisplayFormat("dd/MM/yyyy")
         form.addRow(self._required("Date d'embauche"), self.hire_date)
@@ -477,17 +478,11 @@ class _Abort(Exception):
 # Qt n'a pas de « date vide ». On utilise une date sentinelle affichée comme
 # non renseignée, plutôt que d'imposer une date de naissance à tout le monde.
 
-_EMPTY_DATE = QDate(1900, 1, 1)
+_EMPTY_DATE = DatePicker.EMPTY
 
 
-def _optional_date() -> QDateEdit:
-    widget = QDateEdit(_EMPTY_DATE)
-    widget.setCalendarPopup(True)
-    widget.setDisplayFormat("dd/MM/yyyy")
-    widget.setSpecialValueText("Non renseignée")
-    widget.setMinimumDate(_EMPTY_DATE)
-    widget.setMaximumDate(QDate(2100, 12, 31))
-    return widget
+def _optional_date(open_on: QDate | None = None) -> QDateEdit:
+    return DatePicker(optional=True, open_on=open_on)
 
 
 def _read_optional_date(widget: QDateEdit) -> str | None:

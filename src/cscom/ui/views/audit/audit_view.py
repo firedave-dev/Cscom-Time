@@ -17,7 +17,6 @@ from PyQt6.QtCore import QDate, Qt
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
-    QDateEdit,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -45,6 +44,7 @@ from cscom.ui.widgets.common import (
     ghost_button,
     notify,
 )
+from cscom.ui.widgets.date_picker import DatePicker, link_range
 
 _CATEGORY_LABELS = {
     AuditCategory.AUTH: "Connexions",
@@ -172,20 +172,21 @@ class AuditView(QWidget):
         second.addWidget(self.severity_filter, 1)
 
         second.addWidget(QLabel("Du"))
-        self.date_from = QDateEdit(QDate.currentDate().addDays(-30))
+        self.date_from = DatePicker(QDate.currentDate().addDays(-30))
         self.date_from.setCalendarPopup(True)
         self.date_from.setDisplayFormat("dd/MM/yyyy")
-        self.date_from.setMinimumWidth(125)
+        self.date_from.setMinimumWidth(140)
         self.date_from.dateChanged.connect(lambda _: self.refresh())
         second.addWidget(self.date_from)
 
         second.addWidget(QLabel("Au"))
-        self.date_to = QDateEdit(QDate.currentDate())
+        self.date_to = DatePicker(QDate.currentDate())
         self.date_to.setCalendarPopup(True)
         self.date_to.setDisplayFormat("dd/MM/yyyy")
-        self.date_to.setMinimumWidth(125)
+        self.date_to.setMinimumWidth(140)
         self.date_to.dateChanged.connect(lambda _: self.refresh())
         second.addWidget(self.date_to)
+        link_range(self.date_from, self.date_to)
 
         controls.addLayout(second)
         card.body().addLayout(controls)

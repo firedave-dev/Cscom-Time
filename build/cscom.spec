@@ -19,10 +19,6 @@ SRC = ROOT / "src"
 datas = [
     (str(ROOT / "assets" / "images"), "assets/images"),
     (str(ROOT / "assets" / "models"), "assets/models"),
-    # L'animation de démarrage vit à la racine d'assets, pas dans images/.
-    # Sans cette ligne, l'écran de chargement de l'application livrée reste
-    # vide : le fichier n'existe que dans les sources.
-    (str(ROOT / "assets" / "2_clyde_animated.gif"), "assets"),
     (str(ROOT / "migrations"), "migrations"),
     (str(ROOT / "alembic.ini"), "."),
 ]
