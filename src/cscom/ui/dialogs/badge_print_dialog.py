@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from PyQt6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QDialog,
     QHBoxLayout,
@@ -79,6 +80,21 @@ class BadgePrintDialog(QDialog):
             self.everyone.setChecked(True)
         self.one_service.setEnabled(self.service_combo.count() > 0)
 
+        self.renew = QCheckBox(
+            "Renouveler les badges : les cartes actuelles cesseront de fonctionner"
+        )
+        self.renew.setVisible(context.can("badge.issue"))
+        layout.addWidget(self.renew)
+        self.renew_note = QLabel(
+            "Chaque agent de la sélection reçoit un nouveau badge, y compris ceux "
+            "qui n'en avaient pas. Seules les cartes de cette planche seront "
+            "acceptées par le kiosque."
+        )
+        self.renew_note.setObjectName("Muted")
+        self.renew_note.setWordWrap(True)
+        self.renew_note.setVisible(False)
+        layout.addWidget(self.renew_note)
+
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
@@ -96,6 +112,7 @@ class BadgePrintDialog(QDialog):
         layout.addLayout(buttons)
 
         self.everyone.toggled.connect(self._update)
+        self.renew.toggled.connect(self._update)
         self.service_combo.currentIndexChanged.connect(self._on_service_changed)
         self._update()
 
@@ -119,16 +136,23 @@ class BadgePrintDialog(QDialog):
             return
 
         batch = self._batch
-        count = len(batch.badges)
+        renew = self.renew.isChecked()
+        self.renew_note.setVisible(renew)
+        count = len(batch.employee_uuids) if renew else len(batch.badges)
         pages = (count + 8) // 9
-        self.summary.setText(
-            f"<b>{count}</b> badge(s) à imprimer — {pages} page(s) A4."
-            if count
-            else "Aucun badge actif dans cette sélection."
+        if renew:
+            text = f"<b>{count}</b> badge(s) renouvelé(s) puis imprimé(s) — {pages} page(s) A4."
+            empty = "Aucun agent dans cette sélection."
+        else:
+            text = f"<b>{count}</b> badge(s) à imprimer — {pages} page(s) A4."
+            empty = "Aucun badge actif dans cette sélection."
+        self.summary.setText(text if count else empty)
+        self.print_button.setText(
+            "Renouveler et générer la planche" if renew else "Générer la planche PDF"
         )
         self.print_button.setEnabled(count > 0)
 
-        if batch.without_badge:
+        if batch.without_badge and not renew:
             listed = "<br>".join(batch.without_badge[:_MAX_LISTED])
             more = len(batch.without_badge) - _MAX_LISTED
             self.missing.setText(
@@ -141,11 +165,12 @@ class BadgePrintDialog(QDialog):
             self.missing.setVisible(False)
 
     def _print(self) -> None:
-        if not self._batch or not self._batch.badges:
+        renew = self.renew.isChecked()
+        if not self._batch or not (self._batch.employee_uuids if renew else self._batch.badges):
             return
         try:
             with transaction() as conn:
-                path = self.service.print_batch(conn, self._batch)
+                path = self.service.print_batch(conn, self._batch, renew=renew)
         except (PermissionError, ValueError) as error:
             notify(self, str(error), "error")
             return
@@ -154,6 +179,13 @@ class BadgePrintDialog(QDialog):
             return
 
         _open_file(path)
-        count = len(self._batch.badges)
-        notify(self.parentWidget() or self, f"{count} badge(s) prêts à imprimer.", "success")
+        printed = self.service.last_batch or self._batch
+        count = len(printed.badges)
+        message = (
+            f"{count} badge(s) renouvelé(s) : imprimez la planche et distribuez-la, "
+            "les anciennes cartes sont désactivées."
+            if renew
+            else f"{count} badge(s) prêts à imprimer."
+        )
+        notify(self.parentWidget() or self, message, "success")
         self.accept()

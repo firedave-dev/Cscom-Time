@@ -247,8 +247,16 @@ class EmployeeListView(QWidget):
 
             self.table.setItem(index, 0, _cell(row.matricule, monospace=True))
             self.table.setItem(index, 1, _cell(f"{row.last_name.upper()} {row.first_name}"))
-            self.table.setItem(index, 2, _cell(row.service_name or "—"))
-            self.table.setItem(index, 3, _cell(row.position_title or "—"))
+            # Une fiche sans service ou sans fonction se voit : elle doit être
+            # complétée, sinon le badge et les rapports en héritent.
+            for column, value in ((2, row.service_name), (3, row.position_title)):
+                if value:
+                    self.table.setItem(index, column, _cell(value))
+                else:
+                    self.table.setItem(index, column, _cell(""))
+                    self.table.setCellWidget(
+                        index, column, _centered(StatusPill("À compléter", "warning"))
+                    )
 
             badge_widget = StatusPill(
                 "Actif" if row.badge_code else "Aucun",
