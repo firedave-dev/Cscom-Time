@@ -327,10 +327,16 @@ class MainWindow(QMainWindow):
 
     def _start_sync(self) -> None:
         """Démarre le fil de synchronisation et lui confie l'indicateur."""
+        from functools import partial
+
+        from cscom.sync.central_session import reauthenticate
         from cscom.sync.manager import SyncManager
 
         self.sync = SyncManager(
-            self.ctx.write, self, user_token=self.ctx.api_user_token
+            self.ctx.write,
+            self,
+            user_token=self.ctx.api_user_token,
+            relogin=partial(reauthenticate, self.ctx),
         )
         self.sync.stateChanged.connect(self._on_sync_state)
         self.sync.start()

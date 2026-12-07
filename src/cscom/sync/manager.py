@@ -18,12 +18,19 @@ Trois décisions règlent le problème :
    gratuite.
 3. **La réception garde son rythme**, plus rapproché qu'avant mais régulier :
    personne n'attend après elle.
+
+**Hors ligne, rien n'est perdu ni oublié.** Tant qu'une écriture locale attend,
+chaque tour vérifie si l'API répond ; l'envoi part dès qu'elle revient. Si la
+session centrale manque (connexion faite hors ligne) ou a expiré (kiosque
+allumé toute la nuit), elle est rouverte automatiquement : voir
+``cscom.sync.central_session``.
 """
 
 from __future__ import annotations
 
 import json
 import random
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from PyQt6.QtCore import QThread, pyqtSignal
@@ -59,6 +66,10 @@ DEVICE_CHECK_SECONDS = 300.0
 # au-delà, un retour de réseau passerait inaperçu trop longtemps.
 BACKOFF_SECONDS = (5, 15, 30, 60, 120)
 
+# Délai minimal entre deux réouvertures de session centrale ratées : chaque
+# essai est une vérification de mot de passe côté API.
+RELOGIN_SECONDS = 60.0
+
 
 @dataclass(frozen=True, slots=True)
 class SyncSnapshot:
@@ -76,11 +87,18 @@ class SyncManager(QThread):
     stateChanged = pyqtSignal(object)  # SyncSnapshot
 
     def __init__(
-        self, write_context: WriteContext, parent=None, *, user_token: str | None = None
+        self,
+        write_context: WriteContext,
+        parent=None,
+        *,
+        user_token: str | None = None,
+        relogin: Callable[[], str | None] | None = None,
     ) -> None:
         super().__init__(parent)
         self.ctx = write_context
         self._user_token = user_token
+        self._relogin = relogin
+        self._elapsed_since_relogin = RELOGIN_SECONDS
         self._running = False
         self._failures = 0
 
@@ -119,6 +137,7 @@ class SyncManager(QThread):
 
             self._elapsed_since_pull += TICK_SECONDS
             self._elapsed_since_device_check += TICK_SECONDS
+            self._elapsed_since_relogin += TICK_SECONDS
 
             try:
                 self._tick(force_push=woken)
@@ -162,6 +181,12 @@ class SyncManager(QThread):
             )
             return
 
+        if pending and not self._user_token and self._reopen_session():
+            backend = self._connect(api_url, token, self._user_token)
+            if backend is None:
+                self._emit(SyncStatus.OFFLINE, pending, conflicts, "pas de connexion")
+                return
+
         self._emit(SyncStatus.SYNCING, pending, conflicts)
         engine = SyncEngine(backend, self.ctx)
 
@@ -178,7 +203,8 @@ class SyncManager(QThread):
                         SyncStatus.OFFLINE,
                         pending,
                         conflicts,
-                        "session centrale absente ; modifications conservées localement",
+                        "session centrale absente : reconnectez-vous pour envoyer "
+                        f"{pending} modification(s)",
                     )
                     return
         except Exception as error:
@@ -194,6 +220,13 @@ class SyncManager(QThread):
             self._next_pull_delay = PULL_SECONDS + random.uniform(0, PULL_JITTER)
 
         self._failures = 0
+        if getattr(backend, "session_rejected", False):
+            # Session expirée ou invalidée : on la rouvre, l'envoi repartira
+            # au tour suivant (les écritures restent en file).
+            backend.session_rejected = False
+            self._user_token = None
+            self._elapsed_since_relogin = RELOGIN_SECONDS
+            self._reopen_session()
         pending, conflicts = self._counts()
 
         if report.failures:
@@ -213,6 +246,21 @@ class SyncManager(QThread):
             self._emit(SyncStatus.SYNCED, pending, conflicts, report.summary())
 
         self._flush_discord()
+
+    def _reopen_session(self) -> bool:
+        """Rouvre la session centrale, au plus une fois par minute en cas d'échec."""
+        if self._relogin is None or self._elapsed_since_relogin < RELOGIN_SECONDS:
+            return False
+        self._elapsed_since_relogin = 0.0
+        try:
+            token = self._relogin()
+        except Exception:
+            return False
+        if not token:
+            return False
+        self._user_token = token
+        self._elapsed_since_relogin = RELOGIN_SECONDS
+        return True
 
     # --- Connexion persistante -----------------------------------------------
 

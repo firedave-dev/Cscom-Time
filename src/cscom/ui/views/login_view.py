@@ -187,6 +187,9 @@ class LoginDialog(QDialog):
             with transaction() as conn:
                 result = self.auth.sign_in(conn, username, password)
             if result.ok and result.user:
+                # Gardés en mémoire pour rouvrir la session centrale plus tard
+                # (réseau revenu, session expirée), jamais écrits sur disque.
+                self.ctx.central_credentials = (username, password)
                 self.user = self._authenticate_centrally(username, password, result.user)
         finally:
             self.submit.setEnabled(True)

@@ -38,10 +38,16 @@ class KioskWindow(QMainWindow):
 
     def _start_sync(self) -> None:
         """Le kiosque produit les pointages : il doit les envoyer lui-même."""
+        from functools import partial
+
+        from cscom.sync.central_session import reauthenticate
         from cscom.sync.manager import SyncManager
 
         self.sync = SyncManager(
-            self.ctx.write, self, user_token=self.ctx.api_user_token
+            self.ctx.write,
+            self,
+            user_token=self.ctx.api_user_token,
+            relogin=partial(reauthenticate, self.ctx),
         )
         self.sync.stateChanged.connect(self._on_sync_state)
         self.sync.start()
