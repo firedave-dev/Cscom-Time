@@ -35,8 +35,8 @@ donc en générer de nouveaux.
 
 Pour les comptes `pointage` et `administration`, le compte développeur le fait
 depuis l'application : Administration → Comptes → « Réinitialiser le mot de
-passe… ». Le nouveau mot de passe est affiché une seule fois, envoyé aussitôt à
-l'API centrale et journalisé. Le mot de passe du compte `dev` lui-même ne se
+passe… ». Il saisit lui-même le nouveau mot de passe (deux fois) ; celui-ci est
+envoyé aussitôt à l'API centrale et l'opération est journalisée. Le mot de passe du compte `dev` lui-même ne se
 réinitialise qu'avec l'outil ci-dessous.
 
 ```powershell
@@ -184,6 +184,26 @@ Documents de conception : [`docs/`](docs/)
 | `05-decisions.md` | **décisions verrouillées** — la référence en cas de doute |
 
 ---
+
+### Imprimer les badges
+
+Personnel → « Imprimer les badges… » : tout le personnel ou un service. La
+planche A4 contient 9 badges verticaux au format carte bancaire (54 × 85,6 mm),
+triés par service puis par nom. Les agents sans badge actif sont signalés, pas
+imprimés : émettre un badge en invalide un autre.
+
+Imprimer **à 100 %** (sans « ajuster à la page ») : le QR mesure 46 mm marge
+blanche comprise, ce qui le rend lisible par la caméra du kiosque jusqu'à
+environ 25 cm.
+
+### Synchronisation hors ligne
+
+Chaque écriture part vers l'API dans les secondes qui suivent. Sans réseau,
+elle reste en file et part dès que l'API répond à nouveau. Si la session
+centrale manque (connexion faite hors ligne) ou a expiré (kiosque allumé toute
+la nuit), l'application la rouvre seule avec les identifiants saisis à la
+connexion, conservés en mémoire le temps de la session et jamais écrits sur
+disque. Si le mot de passe a changé entre-temps, il faut se reconnecter.
 
 ## Ce que fait l'application
 

@@ -46,6 +46,9 @@ class ApiBackend(SyncBackend):
         self.token = token
         self.user_token = user_token
         self.user_tokens = dict(user_tokens or {})
+        # Vrai dès que l'API refuse la session utilisateur (expirée, invalide) :
+        # le fil de synchronisation la rouvre alors.
+        self.session_rejected = False
         self.timeout_seconds = timeout_seconds
         self._session = session or requests.Session()
 
@@ -191,6 +194,8 @@ class ApiBackend(SyncBackend):
                 user_session_token=self._token_for(payload),
             )
         except ApiError as error:
+            if error.status_code == 401:
+                self.session_rejected = True
             if error.status_code in (401, 403):
                 return PushResult(applied=False, error=str(error))
             raise

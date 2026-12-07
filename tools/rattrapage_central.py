@@ -16,11 +16,20 @@ Il n'efface jamais rien, ne touche ni aux comptes (``users``) ni aux postes
 Par défaut il **n'écrit rien** : il affiche ce qu'il ferait. Ajouter
 ``--appliquer`` pour envoyer.
 
-    # 1. Sur le poste, fermer l'application puis copier
-    #    C:\\ProgramData\\CSCOM\\db\\cscom.db  (clé USB, partage…)
+    # 1. Sur le poste, fermer l'application puis copier le dossier
+    #    C:\\ProgramData\\CSCOM\\db\\ entier : cscom.db ET cscom.db-wal,
+    #    qui contient les modifications récentes.
     # 2. Sur la machine de développement :
-    .\\.venv\\Scripts\\python.exe tools\\rattrapage_central.py --base D:\\cscom.db
-    .\\.venv\\Scripts\\python.exe tools\\rattrapage_central.py --base D:\\cscom.db --appliquer
+    python tools\\rattrapage_central.py --base D:\\CSCOM\\db\\cscom.db
+    python tools\\rattrapage_central.py --base D:\\CSCOM\\db\\cscom.db --appliquer
+
+``--corriger-index-badges`` remplace l'index d'unicité posé à tort sur
+``badgeCode`` (champ inexistant : il ne laissait entrer qu'un seul badge) par
+un index sur ``badge_code``.
+
+Un matricule déjà pris au central par une autre fiche (une fiche de test,
+typiquement) peut être libéré : ``--liberer-matricule CSC-2026-001`` renomme la
+fiche centrale qui l'occupe en ``CSC-2026-001-ANCIEN``, sans rien effacer.
 
 Les encodages faciaux restent chiffrés : ils sont transmis tels quels.
 """
@@ -30,8 +39,10 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
 import sqlite3
 import sys
+import tempfile
 from datetime import UTC, datetime
 from getpass import getpass
 from pathlib import Path
@@ -110,8 +121,13 @@ def to_document(row: dict[str, Any], now: datetime) -> dict[str, Any]:
 # --- Analyse -------------------------------------------------------------------
 
 
-def plan(conn: sqlite3.Connection, db) -> dict[str, dict[str, list]]:
-    """Pour chaque table : ce qui manque au central, ce qui y est plus ancien."""
+def plan(
+    conn: sqlite3.Connection, db, freed: frozenset[str] = frozenset()
+) -> dict[str, dict[str, list]]:
+    """Pour chaque table : ce qui manque au central, ce qui y est plus ancien.
+
+    ``freed`` : matricules que l'appel libérera au central avant d'envoyer.
+    """
     result: dict[str, dict[str, list]] = {}
     for table_name in TABLES:
         rows = local_rows(conn, table_name)
@@ -129,6 +145,7 @@ def plan(conn: sqlite3.Connection, db) -> dict[str, dict[str, list]]:
                 doc.get(key): doc["_id"]
                 for doc in db[table_name].find({}, {key: 1})
                 if doc.get(key) is not None
+                and not (table_name == "employees" and doc.get(key) in freed)
             }
             clashes = [row for row in missing if row.get(key) in taken]
             missing = [row for row in missing if row.get(key) not in taken]
@@ -183,6 +200,50 @@ def describe_employees(rows: list[dict[str, Any]]) -> None:
 # --- Écriture ------------------------------------------------------------------
 
 
+def free_matricules(
+    db, matricules: frozenset[str], local_uuids: set[str], now: datetime
+) -> list[str]:
+    """Renomme la fiche centrale qui occupe chaque matricule, sans l'effacer."""
+    done = []
+    stamp = f"{int(now.timestamp() * 1000):013d}:00000:rattrapage"
+    for matricule in sorted(matricules):
+        holder = db["employees"].find_one({"matricule": matricule})
+        if holder is None or holder["_id"] in local_uuids:
+            continue  # libre, ou déjà occupé par la bonne fiche
+        renamed = f"{matricule}-ANCIEN"
+        db["employees"].update_one(
+            {"_id": holder["_id"]},
+            {
+                "$set": {
+                    "matricule": renamed,
+                    "hlc": stamp,
+                    "updated_at": stamp,
+                    "serverUpdatedAt": now,
+                }
+            },
+        )
+        done.append(f"{matricule} → {renamed} ({holder['_id']})")
+    return done
+
+
+def fix_badge_index(db) -> list[str]:
+    """Remplace l'index unique sur « badgeCode » par un index sur « badge_code »."""
+    collection = db["employee_badges"]
+    done = []
+    for name, spec in collection.index_information().items():
+        if [field for field, _ in spec.get("key", [])] == ["badgeCode"]:
+            collection.drop_index(name)
+            done.append(f"index {name} (badgeCode) supprimé")
+    collection.create_index(
+        "badge_code",
+        unique=True,
+        name="badge_code_unique",
+        partialFilterExpression={"badge_code": {"$type": "string"}},
+    )
+    done.append("index badge_code_unique (badge_code) en place")
+    return done
+
+
 def apply(db, todo: dict) -> tuple[int, int, list[str]]:
     from pymongo.errors import DuplicateKeyError
 
@@ -214,6 +275,53 @@ def apply(db, todo: dict) -> tuple[int, int, list[str]]:
 # --- Programme -----------------------------------------------------------------
 
 
+def open_copy(path: Path) -> tuple[sqlite3.Connection, Path]:
+    """Ouvre une copie temporaire de la base, journal WAL compris.
+
+    Les écritures récentes d'un poste vivent dans ``cscom.db-wal`` tant
+    qu'elles n'ont pas été reportées dans ``cscom.db`` : lire le fichier seul
+    les ignorerait. On copie les trois fichiers pour ne jamais toucher à
+    l'original (clé USB, lecture seule…).
+    """
+    workdir = Path(tempfile.mkdtemp(prefix="cscom-rattrapage-"))
+    for suffix in ("", "-wal", "-shm"):
+        source = path.with_name(path.name + suffix)
+        if source.is_file():
+            shutil.copy2(source, workdir / source.name)
+    return sqlite3.connect(workdir / path.name), workdir
+
+
+def station_name(path: Path) -> str | None:
+    """Nom du poste, lu dans le config.json voisin (…\\CSCOM\\config.json)."""
+    import json
+
+    for folder in (path.parent, path.parent.parent):
+        config = folder / "config.json"
+        if config.is_file():
+            try:
+                return json.loads(config.read_text(encoding="utf-8")).get("device_name")
+            except (OSError, ValueError):
+                return None
+    return None
+
+
+def check_station_base(conn: sqlite3.Connection, path: Path) -> None:
+    tables = {
+        row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    if {"employees", "devices"} <= tables:
+        return
+    hint = ""
+    nested = path.parent / "db" / path.name
+    if nested.is_file():
+        hint = f"\nLa base du poste est sans doute : {nested}"
+    raise SystemExit(
+        f"{path} n'est pas une base de poste CSCOM "
+        f"({'vide' if not tables else 'tables manquantes'}).{hint}"
+    )
+
+
+
 def read_uri() -> str:
     uri = os.environ.get("CSCOM_MONGO_URI", "").strip()
     if not uri:
@@ -228,13 +336,31 @@ def main(argv: list[str] | None = None, *, db=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--base", required=True, help="copie du fichier cscom.db du poste")
     parser.add_argument("--appliquer", action="store_true", help="écrire dans MongoDB")
+    parser.add_argument(
+        "--liberer-matricule",
+        action="append",
+        default=[],
+        metavar="MATRICULE",
+        help="renommer la fiche centrale qui occupe ce matricule (répétable)",
+    )
+    parser.add_argument(
+        "--corriger-index-badges",
+        action="store_true",
+        help="remplacer l'index unique erroné sur badgeCode par badge_code",
+    )
     args = parser.parse_args(argv)
+    freed = frozenset(args.liberer_matricule)
 
     path = Path(args.base)
     if not path.is_file():
         raise SystemExit(f"Fichier introuvable : {path}")
-    # Lecture seule : la copie du poste n'est jamais modifiée.
-    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    conn, workdir = open_copy(path)
+    try:
+        check_station_base(conn, path)
+    except SystemExit:
+        conn.close()
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise
 
     client = None
     if db is None:
@@ -245,12 +371,12 @@ def main(argv: list[str] | None = None, *, db=None) -> int:
         db = client[DATABASE]
 
     try:
-        origin = conn.execute(
-            "SELECT name FROM devices ORDER BY activated_at LIMIT 1"
-        ).fetchone()
-        print(f"\nBase lue : {path}" + (f" (poste « {origin[0]} »)" if origin else ""))
+        origin = station_name(path)
+        print(f"\nBase lue : {path}" + (f" (poste « {origin} »)" if origin else ""))
 
-        todo = plan(conn, db)
+        if freed:
+            print("\nMatricules à libérer au central : " + ", ".join(sorted(freed)))
+        todo = plan(conn, db, freed)
         if not todo:
             print("La base centrale a déjà tout ce que contient ce poste.")
         else:
@@ -283,6 +409,14 @@ def main(argv: list[str] | None = None, *, db=None) -> int:
         if not todo:
             return 0
 
+        local_employees = {
+            row[0] for row in conn.execute("SELECT uuid FROM employees")
+        }
+        if args.corriger_index_badges:
+            for line in fix_badge_index(db):
+                print(f"  ✓ {line}")
+        for line in free_matricules(db, freed, local_employees, datetime.now(UTC)):
+            print(f"  ✓ matricule libéré : {line}")
         inserted, updated, errors = apply(db, todo)
         print(f"\n✓ {inserted} enregistrement(s) ajouté(s), {updated} mis à jour.")
         for line in errors:
@@ -290,6 +424,7 @@ def main(argv: list[str] | None = None, *, db=None) -> int:
         return 1 if errors else 0
     finally:
         conn.close()
+        shutil.rmtree(workdir, ignore_errors=True)
         if client is not None:
             client.close()
 

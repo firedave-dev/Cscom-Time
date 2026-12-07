@@ -1,9 +1,14 @@
 """Génération des badges : image QR à l'écran et planche imprimable.
 
-Le badge est au format carte bancaire (85,6 × 54 mm), le format des pochettes
-plastique et des porte-badges qu'on trouve partout. La planche en regroupe huit
-par page A4 avec des repères de découpe, pour n'imprimer qu'une feuille quand on
-équipe une équipe entière.
+Le badge est **vertical**, au format carte bancaire (54 × 85,6 mm) : celui des
+pochettes plastique et des porte-badges à pince ou à cordon. La planche A4 en
+regroupe neuf (3 × 3) avec un tracé de découpe, pour équiper un service ou
+tout le personnel en une impression.
+
+Le QR occupe toute la largeur de la carte, marge blanche comprise : 46 mm pour
+un code de 29 modules, soit des modules de 1,2 mm. La marge blanche de quatre
+modules exigée par la norme fait partie de l'image : sans elle, les détecteurs
+peinent à isoler le code (l'ancien badge n'en avait qu'un).
 
 Le QR contient un jeton signé, pas le matricule : voir
 ``cscom.core.security.badge_token``.
@@ -17,25 +22,39 @@ from pathlib import Path
 
 import qrcode
 from qrcode.constants import ERROR_CORRECT_Q
-from reportlab.lib.colors import HexColor, white
+from reportlab.lib.colors import Color, HexColor, white
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.pdfgen.canvas import Canvas
 
 from cscom.config import paths
 from cscom.constants import APP_PUBLISHER, COLOR_PRIMARY
 from cscom.core.clock import local_now
 
-# Format carte bancaire.
-BADGE_WIDTH = 85.6 * mm
-BADGE_HEIGHT = 54 * mm
+# Format carte bancaire, en portrait.
+BADGE_WIDTH = 54 * mm
+BADGE_HEIGHT = 85.6 * mm
+_CORNER = 3 * mm
 
-_COLUMNS = 2
-_ROWS = 4
-_MARGIN_X = 15 * mm
-_MARGIN_Y = 20 * mm
-_GAP_X = 8 * mm
-_GAP_Y = 6 * mm
+# Planche : 3 × 3 badges, centrés sur la page A4.
+_COLUMNS = 3
+_ROWS = 3
+_GAP_X = 6 * mm
+_GAP_Y = 5 * mm
+
+# Zones du badge, mesurées depuis le haut de la carte.
+_HEADER = 14 * mm
+_FOOTER = 6.5 * mm
+_QR_SIZE = 46 * mm  # image QR, marge blanche de quatre modules comprise
+_QR_BORDER_MODULES = 4
+
+_INK = HexColor("#0F172A")
+_MUTED = HexColor("#64748B")
+_PRIMARY_DARK = HexColor("#08508A")
+_PRIMARY_SOFT = HexColor("#E6F0F9")
+_CUT_LINE = HexColor("#B8C2CF")
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,11 +71,13 @@ class BadgeData:
 
 # --- Image QR ----------------------------------------------------------------
 
-def qr_image_bytes(code: str, *, box_size: int = 10, border: int = 2) -> bytes:
+def qr_image_bytes(code: str, *, box_size: int = 10, border: int = _QR_BORDER_MODULES) -> bytes:
     """QR code en PNG.
 
     Correction d'erreur au niveau Q (25 %) : un badge plastifié qui traîne dans
-    une poche finit rayé, et il doit rester lisible.
+    une poche finit rayé, et il doit rester lisible. Le jeton est en base32
+    majuscule : la bibliothèque choisit le mode alphanumérique, le plus compact,
+    donc les modules les plus gros à taille égale.
     """
     qr = qrcode.QRCode(
         version=None,
@@ -96,7 +117,12 @@ def qr_pixmap(code: str, size: int = 220):
 
 # --- Planche PDF -------------------------------------------------------------
 
-def render_badge_sheet(badges: list[BadgeData], destination: Path | None = None) -> Path:
+def render_badge_sheet(
+    badges: list[BadgeData],
+    destination: Path | None = None,
+    *,
+    title: str = "Badges — CSCOM de Socoura",
+) -> Path:
     """Écrit une planche de badges A4 et renvoie le chemin du fichier."""
     if not badges:
         raise ValueError("Aucun badge à imprimer.")
@@ -107,115 +133,216 @@ def render_badge_sheet(badges: list[BadgeData], destination: Path | None = None)
     )
 
     canvas = Canvas(str(target), pagesize=A4)
-    canvas.setTitle("Badges — CSCOM de Socoura")
+    canvas.setTitle(title)
     canvas.setAuthor(APP_PUBLISHER)
 
-    _, page_height = A4
+    page_width, page_height = A4
     per_page = _COLUMNS * _ROWS
+    block_width = _COLUMNS * BADGE_WIDTH + (_COLUMNS - 1) * _GAP_X
+    block_height = _ROWS * BADGE_HEIGHT + (_ROWS - 1) * _GAP_Y
+    origin_x = (page_width - block_width) / 2
+    top_y = page_height - (page_height - block_height) / 2
+    pages = (len(badges) + per_page - 1) // per_page
 
     for index, badge in enumerate(badges):
-        if index > 0 and index % per_page == 0:
-            canvas.showPage()
+        if index % per_page == 0:
+            if index:
+                canvas.showPage()
+            _page_footer(canvas, index // per_page + 1, pages, len(badges), title)
 
         slot = index % per_page
         column = slot % _COLUMNS
         row = slot // _COLUMNS
 
-        x = _MARGIN_X + column * (BADGE_WIDTH + _GAP_X)
-        y = page_height - _MARGIN_Y - (row + 1) * BADGE_HEIGHT - row * _GAP_Y
+        x = origin_x + column * (BADGE_WIDTH + _GAP_X)
+        y = top_y - (row + 1) * BADGE_HEIGHT - row * _GAP_Y
         _draw_badge(canvas, badge, x, y)
 
     canvas.save()
     return target
 
 
+def _page_footer(canvas: Canvas, page: int, pages: int, count: int, title: str) -> None:
+    canvas.setFont("Helvetica", 6.5)
+    canvas.setFillColor(_MUTED)
+    canvas.drawString(
+        12 * mm,
+        7 * mm,
+        f"{title} · {count} badge(s) · découper le long des pointillés, "
+        "imprimer à 100 % (sans « ajuster à la page »)",
+    )
+    canvas.drawRightString(A4[0] - 12 * mm, 7 * mm, f"Page {page}/{pages}")
+
+
 def _draw_badge(canvas: Canvas, badge: BadgeData, x: float, y: float) -> None:
     primary = HexColor(COLOR_PRIMARY)
+    top = y + BADGE_HEIGHT
 
-    # Repères de découpe, hors du badge lui-même.
-    canvas.setStrokeColor(HexColor("#BFC8D4"))
-    canvas.setLineWidth(0.3)
+    # Tracé de découpe, coins arrondis comme une carte.
+    canvas.saveState()
+    canvas.setStrokeColor(_CUT_LINE)
+    canvas.setLineWidth(0.35)
     canvas.setDash(2, 2)
-    canvas.rect(x, y, BADGE_WIDTH, BADGE_HEIGHT)
-    canvas.setDash()
+    canvas.roundRect(x, y, BADGE_WIDTH, BADGE_HEIGHT, _CORNER, stroke=1, fill=0)
+    canvas.restoreState()
 
-    # Bandeau supérieur.
-    header_height = 15 * mm
+    # Tout le reste est découpé à la forme de la carte.
+    canvas.saveState()
+    clip = canvas.beginPath()
+    clip.roundRect(x, y, BADGE_WIDTH, BADGE_HEIGHT, _CORNER)
+    canvas.clipPath(clip, stroke=0, fill=0)
+
+    _draw_header(canvas, x, top, primary)
+    _draw_identity(canvas, badge, x, top, primary)
+    _draw_qr(canvas, badge.badge_code, x, top)
+    _draw_footer(canvas, badge, x, y)
+
+    canvas.restoreState()
+
+
+def _draw_header(canvas: Canvas, x: float, top: float, primary: Color) -> None:
     canvas.setFillColor(primary)
-    canvas.rect(x, y + BADGE_HEIGHT - header_height, BADGE_WIDTH, header_height, stroke=0, fill=1)
+    canvas.rect(x, top - _HEADER, BADGE_WIDTH, _HEADER, stroke=0, fill=1)
 
+    # Une diagonale plus claire donne du relief au bandeau sans le surcharger.
+    canvas.setFillColor(Color(1, 1, 1, alpha=0.10))
+    path = canvas.beginPath()
+    path.moveTo(x + BADGE_WIDTH * 0.58, top)
+    path.lineTo(x + BADGE_WIDTH, top)
+    path.lineTo(x + BADGE_WIDTH, top - _HEADER)
+    path.lineTo(x + BADGE_WIDTH * 0.80, top - _HEADER)
+    path.close()
+    canvas.drawPath(path, stroke=0, fill=1)
+
+    # Emblème sur pastille blanche.
+    disc = 10 * mm
+    disc_x = x + 3.2 * mm
+    disc_y = top - _HEADER + (_HEADER - disc) / 2
+    canvas.setFillColor(white)
+    canvas.circle(disc_x + disc / 2, disc_y + disc / 2, disc / 2, stroke=0, fill=1)
     emblem = paths.emblem_path()
     if emblem.exists():
+        inset = 1.2 * mm
         canvas.drawImage(
             str(emblem),
-            x + 3 * mm,
-            y + BADGE_HEIGHT - header_height + 2.5 * mm,
-            width=10 * mm,
-            height=10 * mm,
+            disc_x + inset,
+            disc_y + inset,
+            width=disc - 2 * inset,
+            height=disc - 2 * inset,
             mask="auto",
             preserveAspectRatio=True,
         )
 
+    text_x = disc_x + disc + 2.4 * mm
     canvas.setFillColor(white)
-    canvas.setFont("Helvetica-Bold", 8.5)
-    canvas.drawString(x + 15.5 * mm, y + BADGE_HEIGHT - 7 * mm, "CSCOM DE SOCOURA")
-    canvas.setFont("Helvetica", 6)
-    canvas.drawString(x + 15.5 * mm, y + BADGE_HEIGHT - 10.5 * mm, "Carte professionnelle")
+    canvas.setFont("Helvetica-Bold", 8.2)
+    canvas.drawString(text_x, top - 6.4 * mm, "CSCOM DE SOCOURA")
+    canvas.setFont("Helvetica", 5.8)
+    canvas.setFillColor(Color(1, 1, 1, alpha=0.85))
+    canvas.drawString(text_x, top - 9.6 * mm, "Carte professionnelle")
 
-    # QR à droite.
-    qr_size = 26 * mm
-    qr_x = x + BADGE_WIDTH - qr_size - 4 * mm
-    qr_y = y + 5 * mm
 
-    from reportlab.lib.utils import ImageReader
+def _draw_identity(canvas: Canvas, badge: BadgeData, x: float, top: float, primary) -> None:
+    """Nom, fonction et service, centrés entre le bandeau et le QR."""
+    centre_x = x + BADGE_WIDTH / 2
+    usable = BADGE_WIDTH - 6 * mm
 
+    name_font, name_size, name_step = "Helvetica-Bold", 10.5, 4.3 * mm
+    name_lines = _fit_lines(badge.full_name.upper(), name_font, name_size, usable, 2)
+    if len(name_lines) > 1:
+        # Un nom sur deux lignes, un peu plus petit, pour laisser respirer le bloc.
+        name_size, name_step = 9.4, 3.8 * mm
+        name_lines = _fit_lines(badge.full_name.upper(), name_font, name_size, usable, 2)
+    info_font, info_size = "Helvetica", 6.6
+
+    # Hauteur du bloc, pour le centrer verticalement dans l'espace disponible.
+    pill_height = 4.4 * mm if badge.position else 0
+    block = len(name_lines) * name_step
+    if badge.position:
+        block += 1.4 * mm + pill_height
+    if badge.service:
+        block += 3.6 * mm
+
+    zone_top = top - _HEADER
+    zone_bottom = top - _HEADER - (BADGE_HEIGHT - _HEADER - _FOOTER - _QR_SIZE)
+    cursor = zone_top - max(2.2 * mm, ((zone_top - zone_bottom) - block) / 2)
+
+    canvas.setFillColor(_INK)
+    canvas.setFont(name_font, name_size)
+    for line in name_lines:
+        cursor -= name_step
+        canvas.drawCentredString(centre_x, cursor + 0.9 * mm, line)
+
+    if badge.position:
+        cursor -= 1.4 * mm
+        text = _ellipsize(badge.position, "Helvetica-Bold", 6.6, usable - 4 * mm)
+        width = stringWidth(text, "Helvetica-Bold", 6.6) + 4 * mm
+        canvas.setFillColor(_PRIMARY_SOFT)
+        canvas.roundRect(
+            centre_x - width / 2, cursor - pill_height, width, pill_height,
+            pill_height / 2, stroke=0, fill=1,
+        )
+        canvas.setFillColor(primary)
+        canvas.setFont("Helvetica-Bold", 6.6)
+        canvas.drawCentredString(centre_x, cursor - pill_height + 1.45 * mm, text)
+        cursor -= pill_height
+
+    if badge.service:
+        cursor -= 3.6 * mm
+        canvas.setFillColor(_MUTED)
+        canvas.setFont(info_font, info_size)
+        canvas.drawCentredString(
+            centre_x, cursor + 0.8 * mm,
+            _ellipsize(badge.service, info_font, info_size, usable),
+        )
+
+
+def _draw_qr(canvas: Canvas, code: str, x: float, top: float) -> None:
+    qr_x = x + (BADGE_WIDTH - _QR_SIZE) / 2
+    qr_y = top - BADGE_HEIGHT + _FOOTER + 0.4 * mm
     canvas.drawImage(
-        ImageReader(BytesIO(qr_image_bytes(badge.badge_code, box_size=8, border=1))),
+        ImageReader(BytesIO(qr_image_bytes(code, box_size=12))),
         qr_x,
         qr_y,
-        width=qr_size,
-        height=qr_size,
+        width=_QR_SIZE,
+        height=_QR_SIZE,
     )
 
-    # Identité à gauche.
-    text_x = x + 4 * mm
-    canvas.setFillColor(HexColor("#111827"))
-    canvas.setFont("Helvetica-Bold", 10.5)
-    name_y = y + BADGE_HEIGHT - header_height - 7 * mm
-    for line in _wrap(badge.full_name.upper(), 22)[:2]:
-        canvas.drawString(text_x, name_y, line)
-        name_y -= 4.6 * mm
 
-    canvas.setFont("Helvetica", 7.5)
-    canvas.setFillColor(HexColor("#4B5563"))
-    detail_y = name_y - 1 * mm
-    for line in (badge.position, badge.service):
-        if line:
-            canvas.drawString(text_x, detail_y, line[:32])
-            detail_y -= 3.8 * mm
-
-    canvas.setFont("Helvetica-Bold", 8)
-    canvas.setFillColor(primary)
-    canvas.drawString(text_x, y + 8 * mm, badge.matricule)
-
-    canvas.setFont("Helvetica", 5.5)
-    canvas.setFillColor(HexColor("#9CA3AF"))
-    canvas.drawString(text_x, y + 4.5 * mm, f"Badge n°{badge.serial}")
+def _draw_footer(canvas: Canvas, badge: BadgeData, x: float, y: float) -> None:
+    canvas.setFillColor(_PRIMARY_DARK)
+    canvas.rect(x, y, BADGE_WIDTH, _FOOTER, stroke=0, fill=1)
+    canvas.setFillColor(white)
+    canvas.setFont("Helvetica-Bold", 7.4)
+    canvas.drawString(x + 4 * mm, y + 2.2 * mm, badge.matricule)
+    canvas.setFont("Helvetica", 5.6)
+    canvas.setFillColor(Color(1, 1, 1, alpha=0.8))
+    canvas.drawRightString(x + BADGE_WIDTH - 4 * mm, y + 2.3 * mm, f"Badge n°{badge.serial}")
 
 
-def _wrap(text: str, width: int) -> list[str]:
-    """Découpe un nom trop long sans couper les mots."""
-    words = text.split()
+# --- Texte -------------------------------------------------------------------
+
+def _fit_lines(text: str, font: str, size: float, width: float, max_lines: int) -> list[str]:
+    """Répartit un nom sur quelques lignes sans couper les mots."""
     lines: list[str] = []
     current = ""
-    for word in words:
+    for word in text.split():
         candidate = f"{current} {word}".strip()
-        if len(candidate) <= width:
+        if stringWidth(candidate, font, size) <= width or not current:
             current = candidate
         else:
-            if current:
-                lines.append(current)
+            lines.append(current)
             current = word
     if current:
         lines.append(current)
-    return lines or [text]
+    if len(lines) > max_lines:
+        lines = [*lines[: max_lines - 1], " ".join(lines[max_lines - 1 :])]
+    return [_ellipsize(line, font, size, width) for line in lines] or [text]
+
+
+def _ellipsize(text: str, font: str, size: float, width: float) -> str:
+    if stringWidth(text, font, size) <= width:
+        return text
+    while text and stringWidth(text + "…", font, size) > width:
+        text = text[:-1]
+    return text.rstrip() + "…"
