@@ -25,6 +25,7 @@ from cscom.core.enums import Role
 from cscom.data.database import transaction
 from cscom.services.auth_service import AuthService
 from cscom.services.context import AppContext, CurrentUser
+from cscom.sync import central_session
 from cscom.sync.api_backend import ApiBackend, ApiError
 from cscom.ui.widgets.common import Card, emblem_pixmap, ghost_button, primary_button
 
@@ -186,6 +187,11 @@ class LoginDialog(QDialog):
         try:
             with transaction() as conn:
                 result = self.auth.sign_in(conn, username, password)
+            if not result.ok and not result.locked and self._accept_central_password(
+                username, password
+            ):
+                with transaction() as conn:
+                    result = self.auth.sign_in(conn, username, password)
             if result.ok and result.user:
                 # Gardés en mémoire pour rouvrir la session centrale plus tard
                 # (réseau revenu, session expirée), jamais écrits sur disque.
@@ -202,6 +208,36 @@ class LoginDialog(QDialog):
             return
 
         self.accept()
+
+    def _accept_central_password(self, username: str, password: str) -> bool:
+        """Mot de passe refusé ici mais accepté par le central : le central fait foi.
+
+        Cas d'un poste installé avant que les comptes centraux soient
+        redéfinis : on se connecte avec le mot de passe du central, que le
+        poste adopte (avec l'identifiant central du compte).
+        """
+        store = get_store()
+        api_url, device_token = store.api_url(), store.device_token()
+        if not api_url or not device_token:
+            return False
+        backend = ApiBackend(api_url, device_token)
+        try:
+            identity = backend.authenticate_user(username, password)
+        except (ApiError, OSError, requests.RequestException, ValueError):
+            return False
+        finally:
+            backend.close()
+        central_uuid = str(identity.get("user_uuid") or "")
+        with transaction() as conn:
+            row = self.auth.users.by_username(conn, username)
+            if row is None or not row.is_active or not central_uuid:
+                return False
+            if row.uuid != central_uuid and not central_session.adopt_central_identity(
+                conn, self.ctx, row.uuid, central_uuid
+            ):
+                return False
+            central_session.adopt_central_password(conn, central_uuid, password)
+        return True
 
     def _authenticate_centrally(
         self, username: str, password: str, user: CurrentUser
@@ -222,6 +258,10 @@ class LoginDialog(QDialog):
             if error.status_code in (401, 403):
                 store.set_api_user_token(api_url, user.uuid, None)
                 self.ctx.api_user_token = None
+                # Mot de passe du poste différent de celui du central : rien ne
+                # pourra partir. Le fil de synchronisation le dira clairement.
+                self.ctx.central_credentials = None
+                self.ctx.central_refused = True
             return user
         except (OSError, requests.RequestException, ValueError):
             return user
@@ -229,10 +269,18 @@ class LoginDialog(QDialog):
             if backend is not None:
                 backend.close()
 
-        if identity.get("user_uuid") != user.uuid:
-            store.set_api_user_token(api_url, user.uuid, None)
-            self.ctx.api_user_token = None
-            return user
+        central_uuid = str(identity.get("user_uuid") or "")
+        if central_uuid != user.uuid:
+            with transaction() as conn:
+                adopted = central_session.adopt_central_identity(
+                    conn, self.ctx, user.uuid, central_uuid
+                )
+            if not adopted:
+                store.set_api_user_token(api_url, user.uuid, None)
+                self.ctx.api_user_token = None
+                return user
+            central_session.switch_current_user(self.ctx, central_uuid)
+            user = replace(user, uuid=central_uuid)
 
         try:
             central_role = Role(identity["role"])
