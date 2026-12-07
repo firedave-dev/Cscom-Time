@@ -28,6 +28,7 @@ from cscom.data.repositories.employee_repo import (
 )
 from cscom.services.context import AppContext
 from cscom.ui.dialogs.badge_dialog import BadgeDialog
+from cscom.ui.dialogs.badge_print_dialog import BadgePrintDialog
 from cscom.ui.dialogs.deactivate_dialog import DeactivateDialog
 from cscom.ui.views.employees.form_dialog import EmployeeFormDialog
 from cscom.ui.widgets.common import (
@@ -111,6 +112,8 @@ class EmployeeListView(QWidget):
             actions.addWidget(ghost_button("Enregistrer un visage", self.enroll_face))
         if self.ctx.can("badge.issue"):
             actions.addWidget(ghost_button("Badge et QR code", self.manage_badge))
+        if self.ctx.can("badge.print"):
+            actions.addWidget(ghost_button("Imprimer les badges…", self.print_badges))
         if self.ctx.can("employee.create"):
             actions.addWidget(primary_button("＋  Nouvel employé", self.create_employee))
         if actions.count() > 1:
@@ -351,6 +354,13 @@ class EmployeeListView(QWidget):
         row = self.selected_row()
         if row is not None:
             self._open_badge_dialog(row.uuid)
+
+    def print_badges(self) -> None:
+        """Planche de badges : tout le personnel ou le service filtré."""
+        BadgePrintDialog(
+            self.ctx, parent=self, service_uuid=self.service_filter.currentData()
+        ).exec()
+        self.refresh()
 
     def _open_badge_dialog(self, employee_uuid: str) -> None:
         dialog = BadgeDialog(self.ctx, employee_uuid, parent=self)
