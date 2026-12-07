@@ -209,6 +209,38 @@ reconnu) le signale au kiosque. Le signalement apparaît au tableau de bord, dan
 suite, avec une note. La case « À traiter » précise ce qui attend : demandes de
 congé et signalements.
 
+### Comptes : le central fait référence
+
+Si les comptes du central ont été recréés (`tools/comptes_mongo.py`), un poste
+installé avant garde ses anciens comptes, sous d'autres identifiants internes :
+le central refusait alors tout ce qu'ils envoyaient. À la connexion, dès que le
+central reconnaît l'identifiant et le mot de passe, le compte du poste adopte
+l'identifiant central et ses modifications en attente partent. Si le mot de
+passe du poste diffère de celui du central, on se connecte avec celui du
+central : le poste l'adopte. Tant qu'aucune session centrale n'est ouverte,
+l'état de synchronisation l'indique au lieu d'afficher « synchronisé ».
+
+### Supprimer une fiche créée par erreur
+
+Compte développeur → Personnel → filtre « Tous les statuts » → clic droit sur
+une fiche sortie des effectifs → « Supprimer la fiche… ». La fiche disparaît de
+tous les postes ; l'opération est journalisée en niveau critique.
+
+### Clés partagées entre postes (visages et badges)
+
+Les visages sont chiffrés, et les badges signés, avec des clés propres au
+poste. Avant la 1.2.2, chaque poste tirait les siennes : un visage enregistré
+sur un poste restait illisible sur un autre, et le kiosque répondait « visage
+non enregistré ». Désormais, chaque poste envoie ses clés à l'API et reçoit le
+trousseau commun (`POST /v1/device/keys`, réservé aux postes approuvés). Le
+premier poste à publier fixe les clés principales ; les autres restent dans le
+trousseau, si bien que les visages et badges déjà produits restent valables.
+
+Un visage enregistré sur un poste qui n'est pas encore passé en 1.2.2 apparaît
+« Illisible ici » dans la liste du personnel. Il le reste jusqu'à ce que ce
+poste se synchronise avec la nouvelle version. S'il a été réinstallé depuis,
+sa clé est perdue : il faut réenregistrer le visage.
+
 ### Référentiels en double
 
 Deux postes qui créent chacun leurs services, fonctions, types de congé ou de
@@ -216,7 +248,8 @@ garde produisent au central des doublons de même code. Chaque poste n'en garde
 qu'un et traduit les références vers celui-ci : un employé rattaché au doublon
 garde son service et sa fonction. Après une mise à jour depuis une version
 antérieure, le poste relit une fois tout le central pour rattraper les
-modifications que l'ancienne version avait ignorées.
+modifications que l'ancienne version avait ignorées. Les documents refusés par
+une version antérieure ont droit à un nouvel essai lors de cette relecture.
 
 ### Synchronisation hors ligne
 

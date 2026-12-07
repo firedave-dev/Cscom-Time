@@ -9,7 +9,7 @@ from __future__ import annotations
 
 APP_NAME = "CSCOM Socoura"
 APP_FULL_NAME = "Gestion du personnel — CSCOM de Socoura"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.2"
 APP_PUBLISHER = "Centre de Santé Communautaire de Socoura"
 
 # --- Identité officielle (docs/05-decisions.md, R2) --------------------------
