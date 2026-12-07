@@ -38,8 +38,10 @@ from sqlalchemy import select
 from sqlalchemy.engine import Row
 
 from cscom.config.secrets import get_store
+from cscom.constants import MIN_PASSWORD_LENGTH
 from cscom.core.clock import parse_iso, to_local
 from cscom.core.enums import Role
+from cscom.core.security.passwords import check_strength
 from cscom.data import schema
 from cscom.data.database import connection, transaction
 from cscom.data.repositories.user_repo import DeviceRepository, UserRepository
@@ -158,9 +160,9 @@ class AdminView(QWidget):
         note = QLabel(
             "Les trois comptes de base ne peuvent pas être supprimés. Le compte "
             "développeur peut réinitialiser le mot de passe des comptes "
-            "« pointage » et « administration » : un nouveau mot de passe est "
-            "tiré au hasard, affiché une seule fois, envoyé à l'API centrale et "
-            "inscrit au journal d'audit."
+            "« pointage » et « administration » : il saisit lui-même le nouveau "
+            "mot de passe, qui est envoyé à l'API centrale et inscrit au journal "
+            "d'audit."
         )
         note.setObjectName("Muted")
         note.setWordWrap(True)
@@ -837,32 +839,25 @@ class AdminView(QWidget):
             notify(self, "Ce compte est désactivé : réactivez-le d'abord.", "warning")
             return
 
-        extra = ""
+        warning = None
         if get_store().api_url() and not self.ctx.api_user_token:
-            extra = (
-                "\n\nAttention : aucune session centrale n'est ouverte sur ce "
-                "poste. Le nouveau mot de passe ne vaudra que sur ce poste tant "
-                "qu'il n'aura pas été envoyé à l'API."
+            warning = (
+                "Aucune session centrale n'est ouverte sur ce poste : le nouveau "
+                "mot de passe partira vers l'API dès qu'elle sera rétablie. "
+                "D'ici là, il ne vaut que sur ce poste."
             )
-        answer = QMessageBox.question(
-            self,
-            "Réinitialiser le mot de passe",
-            f"Générer un nouveau mot de passe pour « {account.username} » ?\n\n"
-            "L'ancien cessera immédiatement de fonctionner." + extra,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
+        dialog = _SetPasswordDialog(account.username, warning=warning, parent=self)
+        if not dialog.exec():
             return
 
         try:
             with transaction() as conn:
-                password = self.auth.reset_password_generated(conn, account.uuid)
-        except (ValueError, PermissionError) as error:
+                ok, message = self.auth.reset_password(conn, account.uuid, dialog.password())
+        except PermissionError as error:
             notify(self, str(error), "error")
             return
 
-        _ShowPasswordDialog(account.username, password, parent=self).exec()
+        notify(self, message, "success" if ok else "error")
         self.refresh()
 
     def _toggle_account(self) -> None:
@@ -1095,50 +1090,97 @@ class AdminView(QWidget):
         self.audio_voice.setEnabled(True)
 
 
-class _ShowPasswordDialog(QDialog):
-    """Affiche une seule fois un mot de passe réinitialisé."""
+class _SetPasswordDialog(QDialog):
+    """Saisie du nouveau mot de passe d'un compte, choisi par le développeur.
 
-    def __init__(self, username: str, password: str, parent: QWidget | None = None) -> None:
+    Il n'est jamais affiché ensuite : seul son condensat est conservé.
+    """
+
+    def __init__(
+        self, username: str, *, warning: str | None = None, parent: QWidget | None = None
+    ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Nouveau mot de passe")
-        self.setMinimumWidth(460)
+        self.setWindowTitle("Réinitialiser le mot de passe")
+        self.setMinimumWidth(440)
         self.setObjectName("Root")
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(26, 22, 26, 20)
-        layout.setSpacing(12)
+        layout.setSpacing(10)
 
-        title = QLabel("Nouveau mot de passe")
+        # Espaces insécables : le nom ne se sépare jamais de ses guillemets.
+        title = QLabel(f"Nouveau mot de passe : « {username} »")
         title.setObjectName("PageTitle")
+        title.setWordWrap(True)
         layout.addWidget(title)
 
-        warning = QLabel(
-            "Notez-le maintenant : il ne sera plus jamais affiché. "
-            "Remettez-le en main propre au titulaire du compte."
+        intro = QLabel(
+            "L'ancien mot de passe cessera immédiatement de fonctionner, sur ce "
+            "poste comme sur les autres après synchronisation. Au moins "
+            f"{MIN_PASSWORD_LENGTH} caractères, dont au moins une lettre et un chiffre."
         )
-        warning.setObjectName("FieldError")
-        warning.setWordWrap(True)
-        layout.addWidget(warning)
+        intro.setObjectName("Muted")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
 
-        credentials = QVBoxLayout()
-        credentials.setSpacing(8)
-        credentials.addWidget(_caption("IDENTIFIANT"))
-        credentials.addWidget(_readonly(username))
-        credentials.addWidget(_caption("MOT DE PASSE"))
-        credentials.addWidget(_readonly(password))
-        layout.addLayout(credentials)
+        if warning:
+            notice = QLabel(warning)
+            notice.setObjectName("FieldError")
+            notice.setWordWrap(True)
+            layout.addWidget(notice)
+
+        layout.addWidget(_caption("NOUVEAU MOT DE PASSE"))
+        self.first = QLineEdit()
+        self.first.setEchoMode(QLineEdit.EchoMode.Password)
+        layout.addWidget(self.first)
+
+        layout.addWidget(_caption("CONFIRMATION"))
+        self.second = QLineEdit()
+        self.second.setEchoMode(QLineEdit.EchoMode.Password)
+        layout.addWidget(self.second)
+
+        show = QCheckBox("Afficher les mots de passe")
+        show.toggled.connect(self._toggle_echo)
+        layout.addWidget(show)
+
+        self.error = QLabel()
+        self.error.setObjectName("FieldError")
+        self.error.setWordWrap(True)
+        self.error.setVisible(False)
+        layout.addWidget(self.error)
 
         layout.addWidget(separator())
         buttons = QHBoxLayout()
-        buttons.addWidget(
-            ghost_button(
-                "Copier les deux",
-                lambda: _copy(f"identifiant : {username}\nmot de passe : {password}", self),
-            )
-        )
         buttons.addStretch()
-        buttons.addWidget(primary_button("J'ai noté", self.accept))
+        buttons.addWidget(ghost_button("Annuler", self.reject))
+        buttons.addWidget(primary_button("Enregistrer le mot de passe", self._validate))
         layout.addLayout(buttons)
+
+        self.first.returnPressed.connect(self.second.setFocus)
+        self.second.returnPressed.connect(self._validate)
+        self.first.setFocus()
+
+    def _toggle_echo(self, shown: bool) -> None:
+        mode = QLineEdit.EchoMode.Normal if shown else QLineEdit.EchoMode.Password
+        self.first.setEchoMode(mode)
+        self.second.setEchoMode(mode)
+
+    def _validate(self) -> None:
+        password = self.first.text()
+        strength = check_strength(password)
+        if not strength.ok:
+            self._fail(strength.message)
+        elif self.second.text() != password:
+            self._fail("Les deux saisies ne sont pas identiques.")
+        else:
+            self.accept()
+
+    def _fail(self, message: str) -> None:
+        self.error.setText(message)
+        self.error.setVisible(True)
+
+    def password(self) -> str:
+        return self.first.text()
 
 
 class _ProvisionDeviceDialog(QDialog):
