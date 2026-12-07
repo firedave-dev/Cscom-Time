@@ -99,7 +99,7 @@ def read_uri() -> str:
 # On les déclare à part pour pouvoir diagnostiquer proprement.
 UNIQUE_INDEXES = {
     "employees": "matricule",
-    "employee_badges": "badgeCode",
+    "employee_badges": "badge_code",
     "users": "username",
 }
 
@@ -175,7 +175,19 @@ def create_indexes(db) -> int:
 
     business = {
         "employees": [([("matricule", ASCENDING)], {"unique": True})],
-        "employee_badges": [([("badgeCode", ASCENDING)], {"unique": True})],
+        # Le champ s'appelle badge_code dans les documents. Un index sur un
+        # champ absent (« badgeCode ») les voit tous à null : un seul badge
+        # entrait dans la collection, tous les autres étaient refusés.
+        "employee_badges": [
+            (
+                [("badge_code", ASCENDING)],
+                {
+                    "unique": True,
+                    "name": "badge_code_unique",
+                    "partialFilterExpression": {"badge_code": {"$type": "string"}},
+                },
+            )
+        ],
         "users": [([("username", ASCENDING)], {"unique": True})],
         "attendance_events": [
             ([("employee_uuid", ASCENDING), ("work_date", DESCENDING)], {}),
