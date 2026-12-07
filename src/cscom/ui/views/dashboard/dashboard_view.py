@@ -7,16 +7,25 @@ et ce qui attend une décision. Le reste est à un clic.
 from __future__ import annotations
 
 from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtWidgets import QLabel, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from cscom.core.clock import local_now, local_today
 from cscom.core.rules.attendance_rules import format_duration
-from cscom.data.database import connection
+from cscom.data.database import connection, transaction
 from cscom.reports.charts import chart_factory
 from cscom.services.context import AppContext
+from cscom.services.incident_service import IncidentService, OpenIncident
 from cscom.services.stats_service import Period, StatsService
+from cscom.ui.dialogs.incident_close_dialog import IncidentCloseDialog, describe
 from cscom.ui.formatting import format_display_datetime
-from cscom.ui.widgets.common import Card, EmptyState, KpiCard, ResponsiveCardGrid
+from cscom.ui.widgets.common import (
+    Card,
+    EmptyState,
+    KpiCard,
+    ResponsiveCardGrid,
+    ghost_button,
+    notify,
+)
 
 
 class DashboardView(QWidget):
@@ -24,6 +33,7 @@ class DashboardView(QWidget):
         super().__init__(parent)
         self.ctx = context
         self.service = StatsService(context)
+        self.incident_service = IncidentService(context)
         self._chart_path = None
         self._series = []
         self._chart_resize_timer = QTimer(self)
@@ -46,6 +56,7 @@ class DashboardView(QWidget):
         layout.addLayout(header)
 
         layout.addWidget(self._build_today())
+        layout.addWidget(self._build_incidents())
         layout.addWidget(self._build_chart(), 1)
         layout.addWidget(self._build_month())
 
@@ -64,6 +75,60 @@ class DashboardView(QWidget):
             self.kpi_leave,
             self.kpi_todo,
         ))
+
+    def _build_incidents(self) -> Card:
+        """Signalements du kiosque en attente : visibles et clôturables ici."""
+        self.incidents_card = Card()
+        self.incidents_card.add_title(
+            "Signalements du kiosque à traiter",
+            "Un agent n'a pas pu pointer normalement. Corrigez son pointage si "
+            "besoin, puis clôturez le signalement.",
+        )
+        self.incidents_list = QVBoxLayout()
+        self.incidents_list.setSpacing(8)
+        self.incidents_card.body().addLayout(self.incidents_list)
+        self.incidents_card.setVisible(False)
+        return self.incidents_card
+
+    def _refresh_incidents(self, incidents: list[OpenIncident]) -> None:
+        while self.incidents_list.count():
+            item = self.incidents_list.takeAt(0)
+            layout = item.layout()
+            if layout is not None:
+                while layout.count():
+                    child = layout.takeAt(0).widget()
+                    if child is not None:
+                        child.deleteLater()
+            elif item.widget() is not None:
+                item.widget().deleteLater()
+
+        can_close = self.ctx.can("incident.resolve")
+        for incident in incidents:
+            row = QHBoxLayout()
+            text = QLabel(describe(incident))
+            text.setWordWrap(True)
+            row.addWidget(text, 1)
+            if can_close:
+                row.addWidget(
+                    ghost_button("Clôturer…", lambda _=False, i=incident: self._close(i))
+                )
+            self.incidents_list.addLayout(row)
+        self.incidents_card.setVisible(bool(incidents))
+
+    def _close(self, incident: OpenIncident) -> None:
+        dialog = IncidentCloseDialog(incident, self)
+        if dialog.exec() != IncidentCloseDialog.DialogCode.Accepted:
+            return
+        try:
+            with transaction() as conn:
+                self.incident_service.close(
+                    conn, incident.uuid, resolved=dialog.resolved, note=dialog.note_text()
+                )
+        except (PermissionError, ValueError) as error:
+            notify(self, str(error), "error")
+            return
+        notify(self, "Signalement clôturé.", "success")
+        self.refresh()
 
     def _build_chart(self) -> QWidget:
         card = Card()
@@ -105,6 +170,7 @@ class DashboardView(QWidget):
             snapshot = self.service.today_snapshot(conn)
             month = self.service.for_centre(conn, month_start, month_end)
             series = self.service.daily_series(conn, trend_start, today)
+            incidents = self.incident_service.open_incidents(conn)
 
         self.subtitle.setText(
             format_display_datetime(
@@ -121,8 +187,9 @@ class DashboardView(QWidget):
         self.kpi_leave.set_value(str(snapshot["leave"]))
         self.kpi_todo.set_value(
             str(month.pending_leaves + month.open_incidents),
-            "congés et incidents",
+            _todo_hint(month.pending_leaves, month.open_incidents),
         )
+        self._refresh_incidents(incidents)
 
         self.kpi_rate.set_value(f"{month.attendance_rate:.0f} %")
         self.kpi_late_total.set_value(format_duration(month.total_late_minutes))
@@ -167,3 +234,13 @@ def _minus_days(day, count: int):
     from datetime import timedelta
 
     return day - timedelta(days=count)
+
+
+def _todo_hint(pending_leaves: int, open_incidents: int) -> str:
+    """Dit précisément ce qui attend : « 2 signalements », pas « congés et incidents »."""
+    parts = []
+    if pending_leaves:
+        parts.append(f"{pending_leaves} demande(s) de congé")
+    if open_incidents:
+        parts.append(f"{open_incidents} signalement(s) du kiosque")
+    return " · ".join(parts) or "rien en attente"
