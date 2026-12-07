@@ -196,6 +196,28 @@ Imprimer **à 100 %** (sans « ajuster à la page ») : le QR mesure 46 mm marge
 blanche comprise, ce qui le rend lisible par la caméra du kiosque jusqu'à
 environ 25 cm.
 
+Case « Renouveler les badges » : chaque agent de la sélection reçoit un nouveau
+badge, y compris ceux qui n'en avaient pas, et les cartes en circulation sont
+désactivées aussitôt. Seules les cartes de la nouvelle planche passent au
+kiosque (dès que celui-ci a synchronisé).
+
+### Signalements du kiosque
+
+Un agent qui ne peut pas pointer (badge illisible ou oublié, visage non
+reconnu) le signale au kiosque. Le signalement apparaît au tableau de bord, dans
+« Signalements du kiosque à traiter » ; « Clôturer… » le marque réglé ou sans
+suite, avec une note. La case « À traiter » précise ce qui attend : demandes de
+congé et signalements.
+
+### Référentiels en double
+
+Deux postes qui créent chacun leurs services, fonctions, types de congé ou de
+garde produisent au central des doublons de même code. Chaque poste n'en garde
+qu'un et traduit les références vers celui-ci : un employé rattaché au doublon
+garde son service et sa fonction. Après une mise à jour depuis une version
+antérieure, le poste relit une fois tout le central pour rattraper les
+modifications que l'ancienne version avait ignorées.
+
 ### Synchronisation hors ligne
 
 Chaque écriture part vers l'API dans les secondes qui suivent. Sans réseau,

@@ -1,6 +1,6 @@
 [project]
 name = "cscom-socoura"
-version = "1.1.0"
+version = "1.2.0"
 description = "Gestion du personnel — Centre de Santé Communautaire de Socoura"
 requires-python = ">=3.11,<3.12"
 

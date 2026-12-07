@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 1, 0, 0),
-    prodvers=(1, 1, 0, 0),
+    filevers=(1, 2, 0, 0),
+    prodvers=(1, 2, 0, 0),
     mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0,
     date=(0, 0)
   ),
@@ -10,12 +10,12 @@ VSVersionInfo(
       StringTable('040C04B0', [
         StringStruct('CompanyName', 'Centre de Sante Communautaire de Socoura'),
         StringStruct('FileDescription', 'Gestion du personnel du CSCOM de Socoura'),
-        StringStruct('FileVersion', '1.1.0.0'),
+        StringStruct('FileVersion', '1.2.0.0'),
         StringStruct('InternalName', 'cscom-socoura'),
         StringStruct('LegalCopyright', 'CSCOM de Socoura'),
         StringStruct('OriginalFilename', 'CSCOM Socoura.exe'),
         StringStruct('ProductName', 'CSCOM Socoura'),
-        StringStruct('ProductVersion', '1.1.0.0')
+        StringStruct('ProductVersion', '1.2.0.0')
       ])
     ]),
     VarFileInfo([VarStruct('Translation', [0x040C, 1200])])
