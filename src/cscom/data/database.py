@@ -134,6 +134,28 @@ def check_sqlite_file(path: Path) -> tuple[bool, str]:
     return True, "Base de données saine."
 
 
+def daily_backup(max_age_hours: float = 20.0) -> Path | None:
+    """Sauvegarde quotidienne, faite au démarrage si la dernière est trop ancienne.
+
+    Sans elle, seule une migration produisait une copie : une base abîmée ou
+    supprimée par erreur faisait perdre tout ce qui n'était pas encore au
+    central. Un échec ne bloque jamais le démarrage.
+    """
+    folder = paths.backups_dir()
+    newest = max(
+        (backup.stat().st_mtime for backup in folder.glob("cscom-*.db")),
+        default=0.0,
+    ) if folder.exists() else 0.0
+    if utc_now().timestamp() - newest < max_age_hours * 3600:
+        return None
+    if not paths.db_path().exists():
+        return None
+    try:
+        return backup_database(label="quotidienne")
+    except Exception:
+        return None
+
+
 def prune_backups(keep_days: int = 30) -> int:
     """Supprime les sauvegardes trop anciennes (décision S5)."""
     if not paths.backups_dir().exists():

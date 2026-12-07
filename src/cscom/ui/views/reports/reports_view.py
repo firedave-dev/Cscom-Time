@@ -9,7 +9,6 @@ from __future__ import annotations
 from PyQt6.QtCore import QDate, Qt
 from PyQt6.QtWidgets import (
     QComboBox,
-    QDateEdit,
     QHBoxLayout,
     QLabel,
     QVBoxLayout,
@@ -30,6 +29,7 @@ from cscom.services.context import AppContext
 from cscom.services.stats_service import Period, StatsService
 from cscom.ui.dialogs.badge_dialog import _open_file
 from cscom.ui.widgets.common import Card, ghost_button, notify, primary_button
+from cscom.ui.widgets.date_picker import DatePicker, link_range
 
 
 class ReportsView(QWidget):
@@ -79,18 +79,19 @@ class ReportsView(QWidget):
         dates.addWidget(self.period, 1)
 
         dates.addWidget(QLabel("Du"))
-        self.start = QDateEdit(QDate.currentDate())
+        self.start = DatePicker(QDate.currentDate())
         self.start.setCalendarPopup(True)
         self.start.setDisplayFormat("dd/MM/yyyy")
-        self.start.setMinimumWidth(125)
+        self.start.setMinimumWidth(140)
         dates.addWidget(self.start)
 
         dates.addWidget(QLabel("Au"))
-        self.end = QDateEdit(QDate.currentDate())
+        self.end = DatePicker(QDate.currentDate())
         self.end.setCalendarPopup(True)
         self.end.setDisplayFormat("dd/MM/yyyy")
-        self.end.setMinimumWidth(125)
+        self.end.setMinimumWidth(140)
         dates.addWidget(self.end)
+        link_range(self.start, self.end)
         dates.addStretch()
         controls.addLayout(dates)
 

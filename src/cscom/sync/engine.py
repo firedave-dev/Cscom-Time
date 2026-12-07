@@ -39,6 +39,25 @@ from cscom.sync.backend import (
 PULL_BATCH = 400
 PUSH_BATCH = 200
 
+# Référentiels identifiés par un code unique. Deux postes qui les créent chacun
+# de leur côté produisent des « jumeaux » : même code, uuid différent. La base
+# locale n'en garde qu'un ; les références vers l'autre sont traduites vers
+# celui-ci, sans quoi un employé rattaché au jumeau perdrait son service.
+TWIN_KEYS: dict[str, str] = {
+    "services": "code",
+    "positions": "code",
+    "leave_types": "code",
+    "shift_types": "code",
+}
+_TWIN_NOTE = "Doublon d'un référentiel local de même code : références traduites."
+
+# Génération de relecture. Les versions antérieures à la 2 comparaient les
+# horodatages ISO et HLC comme du texte : une modification centrale plus
+# récente pouvait être jugée ancienne, marquée traitée et jamais rejouée. Un
+# poste mis à jour relit donc une fois tout le central avec le moteur corrigé.
+RESYNC_GENERATION = "3"
+_RESYNC_MARKER = "__resync__"
+
 
 @dataclass(slots=True)
 class SyncReport:
@@ -89,6 +108,7 @@ class SyncEngine:
         détecte moins de conflits inutiles.
         """
         report = SyncReport()
+        _ensure_resync(conn)
         for table in SYNC_ORDER:
             try:
                 self._pull_table(conn, table, report)
@@ -96,6 +116,7 @@ class SyncEngine:
                 report.errors.append(f"{table} (réception) : {exc}")
                 report.failures += 1
 
+        _absorb_rejected_twins(conn)
         self._retry_deferred(conn, report)
         try:
             self._push_pending(conn, report)
@@ -123,12 +144,14 @@ class SyncEngine:
     def pull_only(self, conn: Connection) -> SyncReport:
         """Receive central changes without a user session; never flush the outbox."""
         report = SyncReport()
+        _ensure_resync(conn)
         for table in SYNC_ORDER:
             try:
                 self._pull_table(conn, table, report)
             except Exception as exc:
                 report.errors.append(f"{table} (réception) : {exc}")
                 report.failures += 1
+        _absorb_rejected_twins(conn)
         self._retry_deferred(conn, report)
         return report
 
@@ -289,16 +312,22 @@ class SyncEngine:
                 error = (
                     "Références étrangères en attente : " + ", ".join(missing)
                     if outcome == "deferred"
+                    else _TWIN_NOTE
+                    if outcome == "twin"
                     else None
                 )
 
             next_status = {
                 "applied": "APPLIED",
                 "skipped": "APPLIED",
+                "twin": "APPLIED",
                 "conflict": "CONFLICT",
                 "deferred": "DEFERRED",
                 "rejected": "REJECTED",
             }[outcome]
+            # Un jumeau garde son contenu : son code sert à traduire les
+            # références qui le désignent.
+            keep_payload = outcome == "twin" or next_status not in {"APPLIED", "CONFLICT"}
             if outcome == "applied":
                 report.pulled += 1
             elif outcome == "conflict":
@@ -311,9 +340,7 @@ class SyncEngine:
                     status=next_status,
                     attempts=schema.sync_inbox.c.attempts + 1,
                     last_error=error,
-                    payload_json=(
-                        "{}" if next_status in {"APPLIED", "CONFLICT"} else row.payload_json
-                    ),
+                    payload_json=row.payload_json if keep_payload else "{}",
                     updated_at=utc_iso(),
                 )
             )
@@ -328,6 +355,8 @@ class SyncEngine:
                 progressed += self._process_inbox(conn, report, collection=table)
             if not progressed:
                 break
+        _restore_reassigned_matricules(conn)
+        _drop_orphans_of_deleted_employees(conn)
 
         from sqlalchemy import func
 
@@ -419,7 +448,11 @@ class SyncEngine:
         ).one_or_none()
 
         values = _to_local(document, table)
+        _translate_twins(conn, table, values)
         remote_hlc = document.hlc or ""
+
+        if local is None and _local_twin(conn, document.table, document.uuid, values):
+            return "twin"
 
         if local is not None:
             local_hlc = getattr(local, "updated_at", "") or ""
@@ -451,6 +484,19 @@ class SyncEngine:
         if hlc_order_key(remote_hlc) <= hlc_order_key(local_hlc):
             return "skipped"
 
+        if document.table == "employees" and values.get("matricule"):
+            holder = conn.execute(
+                select(schema.employees.c.uuid).where(
+                    schema.employees.c.matricule == values["matricule"],
+                    schema.employees.c.deleted_at.is_(None),
+                    schema.employees.c.uuid != document.uuid,
+                )
+            ).scalar()
+            if holder is not None:
+                # Matricule encore pris ici : on garde le numéro local plutôt
+                # que de refuser toute la fiche.
+                values["matricule"] = local.matricule
+
         if not _materially_differs(local, values):
             # Notre propre écriture qui revient du central : rien à appliquer,
             # on adopte seulement son horodatage HLC.
@@ -479,9 +525,9 @@ class SyncEngine:
         table = _table_of(document.table)
         if table is None:
             return [f"collection inconnue: {document.table}"]
-        required, optional = _foreign_key_gaps(
-            conn, table, _to_local(document, table)
-        )
+        values = _to_local(document, table)
+        _translate_twins(conn, table, values)
+        required, optional = _foreign_key_gaps(conn, table, values)
         return [
             f"{column}={value}"
             for column, value in (*required, *optional)
@@ -758,6 +804,215 @@ def _json_object_hook(value: dict):
     return value
 
 
+def _local_twin(conn: Connection, table_name: str, uuid: str, values: dict) -> str | None:
+    """Uuid de l'exemplaire local portant le même code, s'il en existe un autre."""
+    key = TWIN_KEYS.get(table_name)
+    table = _table_of(table_name)
+    if key is None or table is None or values.get("deleted_at"):
+        return None
+    code = values.get(key)
+    if not code:
+        return None
+    return conn.execute(
+        select(table.c.uuid).where(
+            table.c[key] == code,
+            table.c.deleted_at.is_(None),
+            table.c.uuid != uuid,
+        )
+    ).scalar()
+
+
+def _twin_alias(conn: Connection, table_name: str, reference: str) -> str | None:
+    """Traduit l'uuid d'un jumeau reçu du central vers l'exemplaire local."""
+    if table_name not in TWIN_KEYS:
+        return None
+    payload = conn.execute(
+        select(schema.sync_inbox.c.payload_json)
+        .where(
+            schema.sync_inbox.c.collection == table_name,
+            schema.sync_inbox.c.entity_uuid == reference,
+            schema.sync_inbox.c.payload_json != "{}",
+        )
+        .order_by(schema.sync_inbox.c.id.desc())
+        .limit(1)
+    ).scalar()
+    if payload is None:
+        return None
+    data = json.loads(payload, object_hook=_json_object_hook).get("data") or {}
+    return _local_twin(conn, table_name, reference, {**data, "deleted_at": None})
+
+
+def _translate_twins(conn: Connection, table, values: dict) -> None:
+    """Remplace en place les références vers un jumeau par l'exemplaire local."""
+    for foreign_key in table.foreign_keys:
+        target = foreign_key.column
+        if target.table.name not in TWIN_KEYS:
+            continue
+        column_name = foreign_key.parent.name
+        reference = values.get(column_name)
+        if reference is None:
+            continue
+        if conn.execute(select(target).where(target == reference)).first() is not None:
+            continue
+        alias = _twin_alias(conn, target.table.name, reference)
+        if alias is not None:
+            values[column_name] = alias
+
+
+def _absorb_rejected_twins(conn: Connection) -> None:
+    """Reclasse les jumeaux refusés par une version antérieure du moteur.
+
+    Ils restaient en erreur alors qu'ils ne sont que des doublons : leur
+    contenu est conservé pour la traduction des références.
+    """
+    rows = conn.execute(
+        select(
+            schema.sync_inbox.c.id,
+            schema.sync_inbox.c.collection,
+            schema.sync_inbox.c.entity_uuid,
+            schema.sync_inbox.c.payload_json,
+        ).where(
+            schema.sync_inbox.c.status == "REJECTED",
+            schema.sync_inbox.c.collection.in_(tuple(TWIN_KEYS)),
+        )
+    ).all()
+    for row in rows:
+        try:
+            data = json.loads(row.payload_json, object_hook=_json_object_hook).get("data") or {}
+        except (ValueError, AttributeError):
+            continue
+        if _local_twin(conn, row.collection, row.entity_uuid, data) is None:
+            continue
+        conn.execute(
+            update(schema.sync_inbox)
+            .where(schema.sync_inbox.c.id == row.id)
+            .values(status="APPLIED", last_error=_TWIN_NOTE, updated_at=utc_iso())
+        )
+
+
+def _restore_reassigned_matricules(conn: Connection) -> None:
+    """Rend leur matricule central aux employés renumérotés ici, une fois libre.
+
+    ``_resolve_matricule_clash`` renumérote un employé reçu quand son matricule
+    est déjà pris sur ce poste, et le journalise. Dès que le doublon est levé
+    (fiche renommée au central, par exemple), l'employé retrouve son numéro :
+    tous les postes doivent afficher, et imprimer, le même matricule.
+    """
+    logs = schema.audit_logs
+    employees = schema.employees
+    rows = conn.execute(
+        select(logs.c.entity_uuid, logs.c.details_json)
+        .where(logs.c.action == "sync.matricule_reassigned")
+        .order_by(logs.c.occurred_at)
+    ).all()
+    for row in rows:
+        try:
+            details = json.loads(row.details_json or "{}")
+        except ValueError:
+            continue
+        was, now = details.get("was"), details.get("now")
+        if not was or not now or row.entity_uuid is None:
+            continue
+        holder = conn.execute(
+            select(employees.c.uuid).where(
+                employees.c.matricule == was, employees.c.deleted_at.is_(None)
+            )
+        ).scalar()
+        if holder is not None:
+            continue
+        conn.execute(
+            update(employees)
+            .where(employees.c.uuid == row.entity_uuid, employees.c.matricule == now)
+            .values(matricule=was)
+        )
+
+
+def _ensure_resync(conn: Connection) -> None:
+    """Relit tout le central une fois par génération du moteur.
+
+    Les curseurs sont remis à zéro et l'historique déjà traité, vidé de son
+    contenu, est effacé pour que chaque document soit de nouveau reçu et
+    rejoué. Ce qui est en attente, refusé ou en conflit est conservé, comme les
+    jumeaux dont le contenu sert à traduire les références.
+    """
+    state = schema.sync_state
+    marker = conn.execute(
+        select(state.c.last_pull_cursor).where(state.c.collection == _RESYNC_MARKER)
+    ).scalar()
+    if marker == RESYNC_GENERATION:
+        return
+
+    from sqlalchemy import delete
+
+    conn.execute(
+        update(state)
+        .where(state.c.collection != _RESYNC_MARKER)
+        .values(last_pull_cursor=None, updated_at=utc_iso())
+    )
+    conn.execute(
+        delete(schema.sync_inbox).where(
+            schema.sync_inbox.c.status == "APPLIED",
+            schema.sync_inbox.c.payload_json == "{}",
+        )
+    )
+    # Génération 3 : les documents refusés par une version antérieure (postes
+    # sans « created_at », par exemple) ont droit à un nouvel essai.
+    conn.execute(
+        update(schema.sync_inbox)
+        .where(
+            schema.sync_inbox.c.status == "REJECTED",
+            schema.sync_inbox.c.payload_json != "{}",
+        )
+        .values(status="PENDING", last_error=None, updated_at=utc_iso())
+    )
+    values = {"last_pull_cursor": RESYNC_GENERATION, "updated_at": utc_iso()}
+    if marker is None:
+        conn.execute(
+            insert(state), {"collection": _RESYNC_MARKER, "pending_count": 0, **values}
+        )
+    else:
+        conn.execute(update(state).where(state.c.collection == _RESYNC_MARKER).values(**values))
+
+
+def _drop_orphans_of_deleted_employees(conn: Connection) -> int:
+    """Classe les documents en attente qui ne concernent qu'une fiche supprimée.
+
+    Exemple réel : l'horaire d'embauche de la fiche de test attendait un
+    horaire qui n'existe nulle part. La fiche est supprimée ; ce document ne
+    sera jamais utile et ne doit pas rester affiché « en attente » à vie.
+    """
+    inbox = schema.sync_inbox
+    deleted = {
+        uuid
+        for (uuid,) in conn.execute(
+            select(schema.employees.c.uuid).where(schema.employees.c.deleted_at.is_not(None))
+        )
+    }
+    if not deleted:
+        return 0
+    dropped = 0
+    for row_id, payload in conn.execute(
+        select(inbox.c.id, inbox.c.payload_json).where(inbox.c.status == "DEFERRED")
+    ).all():
+        try:
+            data = json.loads(payload or "{}")
+        except ValueError:
+            continue
+        data = data.get("data", data) if isinstance(data, dict) else {}
+        if data.get("employee_uuid") in deleted:
+            conn.execute(
+                update(inbox)
+                .where(inbox.c.id == row_id)
+                .values(
+                    status="APPLIED",
+                    last_error="Fiche supprimée : document sans objet, ignoré.",
+                    updated_at=utc_iso(),
+                )
+            )
+            dropped += 1
+    return dropped
+
+
 def _foreign_key_gaps(
     conn: Connection, table, values: dict
 ) -> tuple[list[tuple[str, object]], list[tuple[str, object]]]:
@@ -841,6 +1096,11 @@ def _to_local(document: RemoteDocument, table) -> dict:
     columns = {column.name for column in table.columns} - {"uuid"}
     values = {key: value for key, value in document.data.items() if key in columns}
     values["updated_at"] = document.hlc or values.get("updated_at") or utc_iso()
+    if "created_at" in columns and not values.get("created_at"):
+        # Les premiers documents de postes, écrits directement par l'API,
+        # n'ont que « createdAt » : la colonne locale est obligatoire.
+        created = document.data.get("createdAt") or document.server_updated_at
+        values["created_at"] = str(created) if created else utc_iso()
     return values
 
 

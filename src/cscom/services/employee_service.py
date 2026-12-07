@@ -338,6 +338,53 @@ class EmployeeService:
             **self._actor(),
         )
 
+    def delete_record(self, conn: Connection, employee_uuid: str, *, reason: str) -> None:
+        """Supprime une fiche créée par erreur (fiche de test, doublon).
+
+        Réservé au développeur et aux fiches déjà sorties des effectifs : un
+        agent en activité se sort d'abord des effectifs, ce qui garde une trace
+        lisible. La fiche est masquée partout (suppression logique synchronisée)
+        ; son historique de pointage et le journal restent intacts.
+        """
+        from cscom.data.repositories.employee_repo import FaceEncodingRepository
+        from cscom.sync import pulse
+
+        self.ctx.require("employee.delete")
+        if len(reason.strip()) < 5:
+            raise ValueError("Le motif de suppression est obligatoire.")
+        before = self.employees.require(conn, employee_uuid)
+        if before.status != EmployeeStatus.LEFT.value:
+            raise ValueError(
+                "Seule une fiche sortie des effectifs peut être supprimée : "
+                "faites d'abord « Sortie des effectifs »."
+            )
+
+        self.badges.revoke_active(
+            conn,
+            employee_uuid,
+            reason=BadgeRevokeReason.DEPARTURE.value,
+            note="Fiche supprimée",
+        )
+        FaceEncodingRepository(self.ctx.write).deactivate_all_for(conn, employee_uuid)
+        self.employees.soft_delete(conn, employee_uuid)
+
+        label = f"{before.last_name.upper()} {before.first_name} ({before.matricule})"
+        self.audit.write(
+            conn,
+            AuditEntry(
+                category=AuditCategory.EMPLOYEE,
+                action="employee.delete",
+                message=f"Suppression de la fiche {label}.",
+                severity=Severity.CRITICAL,
+                entity_type="employees",
+                entity_uuid=employee_uuid,
+                entity_label=label,
+                justification=reason.strip(),
+            ),
+            **self._actor(),
+        )
+        pulse.request_push()
+
     def reactivate(self, conn: Connection, employee_uuid: str) -> None:
         self.ctx.require("employee.update")
         before = self.employees.require(conn, employee_uuid)

@@ -45,6 +45,18 @@ API_URL = "api_url"
 DEVICE_TOKEN = "device_token"
 API_USER_TOKENS = "api_user_tokens"
 DISCORD_WEBHOOKS = "discord_webhooks"
+ORG_KEYRING = "org_keyring"
+BADGE_KEYRING = "badge_keyring"
+
+
+def _parse_key(value: object) -> bytes | None:
+    """Une clé de 32 octets en hexadécimal, ou ``None`` si la valeur n'en est pas une."""
+    if not isinstance(value, str) or len(value) != 64:
+        return None
+    try:
+        return bytes.fromhex(value)
+    except ValueError:
+        return None
 
 
 def _dpapi_available() -> bool:
@@ -183,6 +195,69 @@ class SecretStore:
 
     def set_org_key(self, key: bytes) -> None:
         self.set(ORG_ENCRYPTION_KEY, key.hex())
+
+    # --- Trousseau commun ----------------------------------------------------
+    #
+    # Chaque poste a longtemps tiré ses propres clés : un visage enregistré au
+    # poste RH restait illisible au kiosque, un badge imprimé ailleurs y était
+    # refusé. Le trousseau réunit les clés de tous les postes, échangées par
+    # l'API (voir ``exchange_keys``). La clé principale chiffre et signe ; les
+    # autres ne servent qu'à relire ce qui a été produit avant la mise en commun.
+
+    def org_keys(self) -> list[bytes]:
+        """Clés d'organisation connues, la principale en tête."""
+        return self._ring(ORG_KEYRING, self.org_key())
+
+    def badge_keys(self) -> list[bytes]:
+        """Clés de signature des badges connues, la principale en tête."""
+        return self._ring(BADGE_KEYRING, self.badge_key())
+
+    def _ring(self, name: str, primary: bytes) -> list[bytes]:
+        keys = [primary]
+        for value in self.get(name, []) or []:
+            key = _parse_key(value)
+            if key is not None and key not in keys:
+                keys.append(key)
+        return keys
+
+    def merge_keyring(
+        self,
+        *,
+        org_keys: list[str],
+        badge_keys: list[str],
+        primary_org: str | None,
+        primary_badge: str | None,
+    ) -> bool:
+        """Intègre le trousseau reçu du central. Vrai si quelque chose a changé.
+
+        Aucune clé n'est jamais retirée : une clé oubliée rendrait illisibles
+        les visages et invalides les badges qu'elle a produits.
+        """
+        data = dict(self._load())
+        changed = False
+        for ring_name, current_name, received, primary in (
+            (ORG_KEYRING, ORG_ENCRYPTION_KEY, org_keys, primary_org),
+            (BADGE_KEYRING, BADGE_HMAC_KEY, badge_keys, primary_badge),
+        ):
+            ring: list[str] = []
+            for value in [
+                *(data.get(ring_name) or []),
+                data.get(current_name),
+                *received,
+                primary,
+            ]:
+                key = _parse_key(value)
+                if key is not None and key.hex() not in ring:
+                    ring.append(key.hex())
+            if ring != list(data.get(ring_name) or []):
+                data[ring_name] = ring
+                changed = True
+            if _parse_key(primary) is not None and data.get(current_name) != primary.lower():
+                data[current_name] = primary.lower()
+                changed = True
+        if changed:
+            self._save(data)
+        return changed
 
     def mongo_uri(self) -> str | None:
         return self.get(MONGO_URI)

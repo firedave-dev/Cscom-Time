@@ -5,7 +5,7 @@ d'intégrité, chargement des modèles de reconnaissance faciale (39 Mo). Sans
 retour visuel, l'utilisateur croit que rien ne se passe et double-clique une
 seconde fois sur l'icône.
 
-L'écran affiche donc l'animation et, surtout, **ce que l'application est en
+L'écran affiche donc l'étoile de vie, qui pulse doucement, et surtout **ce que l'application est en
 train de faire**. Une barre qui avance sans rien dire ne rassure personne ;
 « Vérification de la base de données » si.
 """
@@ -14,21 +14,19 @@ from __future__ import annotations
 
 import time
 
-from PyQt6.QtCore import QSize, Qt, QTimer
-from PyQt6.QtGui import QMovie
+from PyQt6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QTimer
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
+    QGraphicsOpacityEffect,
     QLabel,
     QProgressBar,
     QVBoxLayout,
     QWidget,
 )
 
-from cscom.config import paths
 from cscom.constants import APP_PUBLISHER, APP_VERSION
 
-ANIMATION_FILE = "2_clyde_animated.gif"
 ANIMATION_SIZE = 132
 
 # Durée d'affichage minimale. Sur une machine rapide avec une base déjà à jour,
@@ -48,7 +46,7 @@ class SplashScreen(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setFixedSize(460, 380)
-        self._movie: QMovie | None = None
+        self._pulse: QPropertyAnimation | None = None
         self._shown_at = time.monotonic()
 
         outer = QVBoxLayout(self)
@@ -106,27 +104,25 @@ class SplashScreen(QWidget):
     # --- Animation -----------------------------------------------------------
 
     def _load_animation(self) -> None:
-        """Charge le GIF animé, avec repli sur l'emblème s'il est absent.
+        """Étoile de vie, avec une pulsation lente qui montre que l'on travaille.
 
-        L'application doit démarrer même si un fichier d'illustration manque :
-        un écran de chargement n'est pas une raison d'échouer.
+        L'emblème est dessiné même si le fichier manque (repli dans
+        ``emblem_pixmap``) : un écran de chargement n'est pas une raison d'échouer.
         """
-        path = paths.assets_dir() / ANIMATION_FILE
-        if not path.exists():
-            path = paths.assets_dir() / "images" / ANIMATION_FILE
-
-        if path.exists():
-            movie = QMovie(str(path))
-            if movie.isValid():
-                movie.setScaledSize(QSize(ANIMATION_SIZE, ANIMATION_SIZE))
-                self.animation.setMovie(movie)
-                movie.start()
-                self._movie = movie
-                return
-
         from cscom.ui.widgets.common import emblem_pixmap
 
-        self.animation.setPixmap(emblem_pixmap(ANIMATION_SIZE - 24))
+        self.animation.setPixmap(emblem_pixmap(ANIMATION_SIZE - 12))
+        effect = QGraphicsOpacityEffect(self.animation)
+        self.animation.setGraphicsEffect(effect)
+        pulse = QPropertyAnimation(effect, b"opacity", self)
+        pulse.setDuration(1400)
+        pulse.setKeyValueAt(0.0, 1.0)
+        pulse.setKeyValueAt(0.5, 0.45)
+        pulse.setKeyValueAt(1.0, 1.0)
+        pulse.setEasingCurve(QEasingCurve.Type.InOutSine)
+        pulse.setLoopCount(-1)
+        pulse.start()
+        self._pulse = pulse
 
     def _centre(self) -> None:
         screen = QApplication.primaryScreen()
@@ -166,16 +162,16 @@ class SplashScreen(QWidget):
         """Affiche une erreur bloquante, en rouge, et arrête l'animation."""
         self.status.setText(message)
         self.status.setStyleSheet("color: #DC2626; font-weight: 600;")
-        if self._movie is not None:
-            self._movie.stop()
+        if self._pulse is not None:
+            self._pulse.stop()
         QApplication.processEvents()
 
     def finish(self, window: QWidget | None = None) -> None:
         """Ferme l'écran, après une durée minimale de visibilité."""
         self._wait_minimum()
 
-        if self._movie is not None:
-            self._movie.stop()
+        if self._pulse is not None:
+            self._pulse.stop()
         self.status.setText("Prêt.")
         QApplication.processEvents()
 

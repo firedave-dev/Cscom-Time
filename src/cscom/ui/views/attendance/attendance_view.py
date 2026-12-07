@@ -16,7 +16,6 @@ from PyQt6.QtCore import QDate, Qt
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
-    QDateEdit,
     QDialog,
     QHBoxLayout,
     QHeaderView,
@@ -50,6 +49,7 @@ from cscom.ui.widgets.common import (
     primary_button,
     separator,
 )
+from cscom.ui.widgets.date_picker import DatePicker
 
 _TONES = {
     DayStatus.PRESENT: "success",
@@ -126,7 +126,7 @@ class AttendanceView(QWidget):
         date_row = QHBoxLayout()
         date_row.setSpacing(8)
         date_row.addWidget(ghost_button("◀", lambda: self._shift_day(-1)))
-        self.date_picker = QDateEdit(QDate.currentDate())
+        self.date_picker = DatePicker(QDate.currentDate())
         self.date_picker.setCalendarPopup(True)
         self.date_picker.setDisplayFormat("dd/MM/yyyy")
         self.date_picker.setMinimumWidth(125)
@@ -560,7 +560,7 @@ class AddPunchDialog(QDialog):
         row = QHBoxLayout()
         left = QVBoxLayout()
         left.addWidget(_label("Journée"))
-        self.date_picker = QDateEdit(
+        self.date_picker = DatePicker(
             QDate(work_date.year, work_date.month, work_date.day)
         )
         self.date_picker.setCalendarPopup(True)

@@ -297,8 +297,9 @@ class AttendanceService:
         """Agents qui ne peuvent pas encore pointer, faute de visage enregistré."""
         from cscom.core.enums import EmployeeStatus
         from cscom.data.repositories.employee_repo import FaceEncodingRepository
+        from cscom.services.punch_service import face_status
 
-        enrolled = FaceEncodingRepository(self.ctx.write).employees_with_face(conn)
+        _, enrolled = face_status(conn, FaceEncodingRepository(self.ctx.write))
         return [
             employee
             for employee in self.employees.search(

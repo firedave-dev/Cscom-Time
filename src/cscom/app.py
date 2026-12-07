@@ -21,7 +21,7 @@ from PyQt6.QtWidgets import QApplication, QMessageBox
 from cscom.config import paths, single_instance
 from cscom.config.secrets import get_store
 from cscom.constants import APP_NAME, APP_PUBLISHER, APP_VERSION
-from cscom.data.database import check_integrity, get_engine, prune_backups
+from cscom.data.database import check_integrity, daily_backup, get_engine, prune_backups
 from cscom.data.migrator import upgrade_to_head
 from cscom.services.bootstrap_service import BootstrapService
 from cscom.services.context import AppContext, load_or_create_device
@@ -125,6 +125,7 @@ def run() -> int:
         return 1
 
     prune_backups()
+    daily_backup()
 
     # --- Identité du poste ---------------------------------------------------
     splash.step("Identification du poste…")

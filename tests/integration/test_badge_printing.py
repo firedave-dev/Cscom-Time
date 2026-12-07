@@ -150,3 +150,35 @@ def test_the_qr_keeps_a_full_quiet_zone_and_reads_small() -> None:
     frame[y : y + small.shape[0], x : x + small.shape[1]] = small
     text, _, _ = cv2.QRCodeDetectorAruco().detectAndDecode(frame)
     assert text == code
+
+
+def test_renewing_invalidates_every_card_in_circulation(as_admin: AppContext, tmp_path) -> None:
+    """Planche renouvelée : seules ses cartes sont valides, même pour qui n'en avait pas."""
+    services = _services(as_admin)
+    kept = _hire(as_admin, "Traoré", services["MAT"])
+    lost = _hire(as_admin, "Sangaré", services["MAT"])
+    with transaction() as conn:
+        EmployeeService(as_admin).revoke_badge(
+            conn, lost, reason=BadgeRevokeReason.LOST, note="Perdu"
+        )
+        old_code = BadgeRepository(as_admin.write).active_for(conn, kept).badge_code
+
+    printer = BadgePrintService(as_admin)
+    with transaction() as conn:
+        batch = printer.prepare(conn, services["MAT"])
+        assert len(batch.badges) == 1 and len(batch.employee_uuids) == 2
+        printer.print_batch(conn, batch, tmp_path / "planche.pdf", renew=True)
+
+    printed = printer.last_batch
+    assert printed is not None and len(printed.badges) == 2
+    with connection() as conn:
+        badges = BadgeRepository(as_admin.write)
+        old = badges.by_code(conn, old_code)
+        renewed = {badges.active_for(conn, uuid).badge_code for uuid in (kept, lost)}
+        logged = conn.execute(
+            select(schema.audit_logs).where(schema.audit_logs.c.action == "badge.renew_batch")
+        ).one()
+    assert not old.is_active, "l'ancienne carte doit être refusée par le kiosque"
+    assert old_code not in renewed
+    assert renewed == {badge.badge_code for badge in printed.badges}
+    assert "2 badge(s)" in logged.message

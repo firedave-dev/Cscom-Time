@@ -431,11 +431,77 @@ QCalendarWidget QWidget {{
     background: {surface};
     color: {text};
 }}
+QCalendarWidget {{
+    border: 1px solid {border_strong};
+    border-radius: 10px;
+}}
+QCalendarWidget QWidget#qt_calendar_navigationbar {{
+    background: {primary};
+    border-top-left-radius: 9px;
+    border-top-right-radius: 9px;
+    min-height: 38px;
+}}
 QCalendarWidget QToolButton {{
+    background: transparent;
+    color: #FFFFFF;
+    border: none;
+    border-radius: 6px;
+    padding: 5px 9px;
+    font-weight: 700;
+    font-size: 14px;
+}}
+QCalendarWidget QToolButton:hover {{ background: {primary_hover}; }}
+QCalendarWidget QToolButton#qt_calendar_prevmonth,
+QCalendarWidget QToolButton#qt_calendar_nextmonth {{
+    font-size: 20px;
+    min-width: 30px;
+    qproperty-icon: none;
+}}
+QCalendarWidget QToolButton::menu-indicator {{ image: none; width: 0; }}
+QCalendarWidget QMenu {{ background: {surface}; color: {text}; }}
+QCalendarWidget QSpinBox {{
     background: {surface};
     color: {text};
+    border: 1px solid {border_strong};
+    border-radius: 6px;
+    padding: 2px 6px;
+    min-width: 60px;
+}}
+QCalendarWidget QAbstractItemView {{
+    background: {surface};
+    color: {text};
+    selection-background-color: {primary};
+    selection-color: #FFFFFF;
+    outline: 0;
+    font-size: 13px;
+}}
+QCalendarWidget QAbstractItemView:disabled {{ color: {border_strong}; }}
+QWidget#DateCalendarFooter {{
+    border-top: 1px solid {border};
+    border-bottom-left-radius: 9px;
+    border-bottom-right-radius: 9px;
+}}
+QPushButton#DateTodayButton {{
+    background: {primary_soft};
+    color: {primary};
     border: none;
-    padding: 5px;
+    border-radius: 6px;
+    padding: 5px 12px;
+    font-weight: 700;
+}}
+QPushButton#DateTodayButton:hover {{ background: {primary}; color: #FFFFFF; }}
+QDateEdit::drop-down {{
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    width: 28px;
+    border: none;
+}}
+QDateEdit::down-arrow {{
+    image: none;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-top: 5px solid {text_muted};
+    margin-right: 10px;
 }}
 QTabBar::tab {{
     background: transparent;

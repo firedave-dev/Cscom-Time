@@ -14,7 +14,6 @@ from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
-    QDateEdit,
     QDialog,
     QHBoxLayout,
     QHeaderView,
@@ -46,6 +45,7 @@ from cscom.ui.widgets.common import (
     primary_button,
     separator,
 )
+from cscom.ui.widgets.date_picker import DatePicker, link_range
 
 _STATUS_TONES = {
     LeaveStatus.PENDING: "warning",
@@ -335,7 +335,7 @@ class LeaveRequestDialog(QDialog):
         dates = QHBoxLayout()
         start_block = QVBoxLayout()
         start_block.addWidget(_label("Du"))
-        self.start = QDateEdit(QDate.currentDate())
+        self.start = DatePicker(QDate.currentDate())
         self.start.setCalendarPopup(True)
         self.start.setDisplayFormat("dd/MM/yyyy")
         self.start.dateChanged.connect(self._recompute)
@@ -344,13 +344,14 @@ class LeaveRequestDialog(QDialog):
 
         end_block = QVBoxLayout()
         end_block.addWidget(_label("Au"))
-        self.end = QDateEdit(QDate.currentDate().addDays(1))
+        self.end = DatePicker(QDate.currentDate().addDays(1))
         self.end.setCalendarPopup(True)
         self.end.setDisplayFormat("dd/MM/yyyy")
         self.end.dateChanged.connect(self._recompute)
         end_block.addWidget(self.end)
         dates.addLayout(end_block)
         layout.addLayout(dates)
+        link_range(self.start, self.end)
 
         halves = QHBoxLayout()
         self.start_half = QCheckBox("Commence l'après-midi")

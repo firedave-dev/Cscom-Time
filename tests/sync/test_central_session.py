@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 import requests
 
@@ -191,3 +193,108 @@ def test_failed_reopening_is_not_retried_more_than_once_a_minute(
 
     assert attempts == [1]
     assert pushes == []  # sans session, rien ne part : tout reste en file
+
+
+# --- Comptes recréés au central -------------------------------------------------
+
+
+def _station_with_local_accounts(context: AppContext) -> tuple[AppContext, dict[str, str]]:
+    """Poste dont les comptes ont été créés avant la remise à zéro du central."""
+    from sqlalchemy import select
+
+    from cscom.core.enums import DeviceType
+    from cscom.data import schema
+    from cscom.data.database import transaction
+    from cscom.services.auth_service import AuthService
+    from cscom.services.bootstrap_service import BootstrapService
+
+    with transaction() as conn:
+        result = BootstrapService(context).initialise_locally(
+            conn, device_name="Poste", device_type=DeviceType.ADMIN
+        )
+    passwords = {a.role.value: a.temporary_password for a in result.accounts}
+    with transaction() as conn:
+        assert AuthService(context).sign_in(conn, "dev", passwords["DEV"]).ok
+        uuids = {
+            row.username: row.uuid
+            for row in conn.execute(select(schema.users.c.username, schema.users.c.uuid))
+        }
+        # Réinitialisation faite sur ce poste, encore en file.
+        AuthService(context).reset_password(conn, uuids["administration"], "Socoura2026")
+        # Versions centrales reçues, refusées comme doublons de nom.
+        for index, username in enumerate(("pointage", "administration", "dev")):
+            conn.execute(
+                schema.sync_inbox.insert(),
+                {
+                    "collection": "users",
+                    "entity_uuid": f"central-{username}",
+                    "server_updated_at": f"2026-12-03 13:3{index}:00",
+                    "hlc": f"179631250723{index}:00000:seed",
+                    "payload_json": json.dumps(
+                        {"data": {"username": username, "role": "X"}, "deleted": False}
+                    ),
+                    "status": "REJECTED",
+                    "attempts": 1,
+                    "first_seen_at": "2026-12-03T13:30:00Z",
+                    "updated_at": "2026-12-03T13:30:00Z",
+                },
+            )
+    return context, uuids
+
+
+def test_local_accounts_adopt_their_central_identity(context: AppContext) -> None:
+    from sqlalchemy import select
+
+    from cscom.data import schema
+    from cscom.data.database import connection, transaction
+
+    ctx, old = _station_with_local_accounts(context)
+    with transaction() as conn:
+        assert central_session.adopt_central_identity(conn, ctx, old["dev"], "central-dev")
+    central_session.switch_current_user(ctx, "central-dev")
+
+    with connection() as conn:
+        uuids = {
+            row.username: row.uuid
+            for row in conn.execute(select(schema.users.c.username, schema.users.c.uuid))
+        }
+        pending = conn.execute(
+            select(schema.sync_outbox).where(schema.sync_outbox.c.status == "PENDING")
+        ).all()
+        broken = conn.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
+
+    assert uuids == {
+        "pointage": "central-pointage",
+        "administration": "central-administration",
+        "dev": "central-dev",
+    }
+    assert not broken
+    assert ctx.user.uuid == "central-dev" and ctx.write.user_uuid == "central-dev"
+    accounts = {row.entity_uuid for row in pending if row.entity_table == "users"}
+    assert "central-administration" in accounts
+    assert accounts <= set(uuids.values())
+    for row in pending:
+        assert old["dev"] not in row.payload_json, "écriture encore signée par l'ancien compte"
+        assert old["administration"] not in row.payload_json
+
+
+def test_reopening_the_session_adopts_the_central_identity(
+    context: AppContext, store: _Store, monkeypatch
+) -> None:
+    ctx, old = _station_with_local_accounts(context)
+    ctx.central_credentials = ("dev", "Socoura2026")
+    _fake_api(monkeypatch, "central-dev")
+
+    assert central_session.reauthenticate(ctx) == "fresh-token"
+    assert ctx.user.uuid == "central-dev"
+    assert store.tokens["central-dev"] == "fresh-token"
+
+
+def test_a_central_identity_already_taken_here_is_refused(context: AppContext) -> None:
+    from cscom.data.database import transaction
+
+    ctx, old = _station_with_local_accounts(context)
+    with transaction() as conn:
+        assert not central_session.adopt_central_identity(
+            conn, ctx, old["dev"], old["administration"]
+        )

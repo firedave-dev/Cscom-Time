@@ -27,6 +27,7 @@ from cscom.data.repositories.employee_repo import (
     ServiceRepository,
 )
 from cscom.services.context import AppContext
+from cscom.services.punch_service import face_status
 from cscom.ui.dialogs.badge_dialog import BadgeDialog
 from cscom.ui.dialogs.badge_print_dialog import BadgePrintDialog
 from cscom.ui.dialogs.deactivate_dialog import DeactivateDialog
@@ -64,6 +65,7 @@ class EmployeeListView(QWidget):
         self.ctx = context
         self._rows: list[Row] = []
         self._with_face: set[str] = set()
+        self._unreadable_face: set[str] = set()
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(26, 22, 26, 22)
@@ -223,7 +225,9 @@ class EmployeeListView(QWidget):
                 statuses=statuses,
             )
             counts = EmployeeRepository(self.ctx.write).count_by_status(conn)
-            self._with_face = FaceEncodingRepository(self.ctx.write).employees_with_face(conn)
+            enrolled, readable = face_status(conn, FaceEncodingRepository(self.ctx.write))
+            self._with_face = readable
+            self._unreadable_face = enrolled - readable
 
         self._fill_table()
         self._fill_kpis(counts)
@@ -247,8 +251,16 @@ class EmployeeListView(QWidget):
 
             self.table.setItem(index, 0, _cell(row.matricule, monospace=True))
             self.table.setItem(index, 1, _cell(f"{row.last_name.upper()} {row.first_name}"))
-            self.table.setItem(index, 2, _cell(row.service_name or "—"))
-            self.table.setItem(index, 3, _cell(row.position_title or "—"))
+            # Une fiche sans service ou sans fonction se voit : elle doit être
+            # complétée, sinon le badge et les rapports en héritent.
+            for column, value in ((2, row.service_name), (3, row.position_title)):
+                if value:
+                    self.table.setItem(index, column, _cell(value))
+                else:
+                    self.table.setItem(index, column, _cell(""))
+                    self.table.setCellWidget(
+                        index, column, _centered(StatusPill("À compléter", "warning"))
+                    )
 
             badge_widget = StatusPill(
                 "Actif" if row.badge_code else "Aucun",
@@ -257,10 +269,17 @@ class EmployeeListView(QWidget):
             self.table.setCellWidget(index, 4, _centered(badge_widget))
 
             enrolled = row.uuid in self._with_face
-            face_widget = StatusPill(
-                "Enregistré" if enrolled else "À faire",
-                "success" if enrolled else "warning",
-            )
+            if enrolled:
+                face_widget = StatusPill("Enregistré", "success")
+            elif row.uuid in self._unreadable_face:
+                face_widget = StatusPill("Illisible ici", "danger")
+                face_widget.setToolTip(
+                    "Visage enregistré sur un autre poste dont la clé n'est pas "
+                    "encore partagée. Il le sera dès que ce poste se synchronisera "
+                    "avec la version 1.2.2 ; sinon, réenregistrez le visage."
+                )
+            else:
+                face_widget = StatusPill("À faire", "warning")
             self.table.setCellWidget(index, 5, _centered(face_widget))
 
             status = EmployeeStatus(row.status)
@@ -327,6 +346,8 @@ class EmployeeListView(QWidget):
                 menu.addAction("Réintégrer dans les effectifs", self.reactivate_selected)
             else:
                 menu.addAction("Sortie des effectifs…", self.deactivate_selected)
+        if self.ctx.can("employee.delete") and row.status == EmployeeStatus.LEFT.value:
+            menu.addAction("Supprimer la fiche…", self.delete_selected)
         if not menu.isEmpty():
             menu.exec(self.table.viewport().mapToGlobal(position))
 
@@ -385,6 +406,35 @@ class EmployeeListView(QWidget):
         dialog = DeactivateDialog(self.ctx, row, parent=self)
         if dialog.exec():
             self.refresh()
+
+    def delete_selected(self) -> None:
+        """Supprime une fiche créée par erreur, après confirmation."""
+        row = self.selected_row()
+        if row is None:
+            return
+        from PyQt6.QtWidgets import QInputDialog
+
+        from cscom.data.database import transaction
+        from cscom.services.employee_service import EmployeeService
+
+        name = f"{row.last_name.upper()} {row.first_name} ({row.matricule})"
+        reason, ok = QInputDialog.getText(
+            self,
+            "Supprimer la fiche",
+            f"Supprimer définitivement la fiche {name} ?\n\n"
+            "Elle disparaîtra de tous les postes. Indiquez le motif "
+            "(ex. : fiche de test, doublon) :",
+        )
+        if not ok:
+            return
+        try:
+            with transaction() as conn:
+                EmployeeService(self.ctx).delete_record(conn, row.uuid, reason=reason)
+        except (PermissionError, ValueError) as exc:
+            notify(self, str(exc), "error")
+            return
+        notify(self, f"Fiche {name} supprimée.", "success")
+        self.refresh()
 
     def reactivate_selected(self) -> None:
         row = self.selected_row()

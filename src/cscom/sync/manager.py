@@ -62,6 +62,10 @@ PULL_JITTER = 3.0
 # change qu'exceptionnellement.
 DEVICE_CHECK_SECONDS = 300.0
 
+# Mise en commun des clés (visages, badges) : à la connexion, puis de loin en
+# loin pour recevoir celles d'un poste mis à jour entre-temps.
+KEYS_SECONDS = 600.0
+
 # Après un échec, on espace les tentatives sans jamais dépasser deux minutes :
 # au-delà, un retour de réseau passerait inaperçu trop longtemps.
 BACKOFF_SECONDS = (5, 15, 30, 60, 120)
@@ -85,6 +89,7 @@ class SyncManager(QThread):
     """Envoi événementiel, réception périodique, connexion persistante."""
 
     stateChanged = pyqtSignal(object)  # SyncSnapshot
+    keysChanged = pyqtSignal()  # trousseau enrichi : visages à relire
 
     def __init__(
         self,
@@ -108,6 +113,7 @@ class SyncManager(QThread):
         self._backend_user_token: str | None = None
         self._elapsed_since_pull = 0.0
         self._elapsed_since_device_check = 0.0
+        self._elapsed_since_keys = KEYS_SECONDS
         self._device_ok = True
         self._next_pull_delay = PULL_SECONDS
 
@@ -138,6 +144,7 @@ class SyncManager(QThread):
             self._elapsed_since_pull += TICK_SECONDS
             self._elapsed_since_device_check += TICK_SECONDS
             self._elapsed_since_relogin += TICK_SECONDS
+            self._elapsed_since_keys += TICK_SECONDS
 
             try:
                 self._tick(force_push=woken)
@@ -180,6 +187,8 @@ class SyncManager(QThread):
                 SyncStatus.BLOCKED, pending, conflicts, "ce poste n'est pas approuvé"
             )
             return
+
+        self._share_keys(backend)
 
         if pending and not self._user_token and self._reopen_session():
             backend = self._connect(api_url, token, self._user_token)
@@ -242,6 +251,16 @@ class SyncManager(QThread):
         elif report.errors or report.failures:
             detail = report.errors[0][:70] if report.errors else report.summary()
             self._emit(SyncStatus.OFFLINE, pending, conflicts, detail)
+        elif pending and not self._user_token:
+            # Réception faite, mais rien ne peut partir : ne pas afficher
+            # « synchronisé » alors que des modifications attendent.
+            self._emit(
+                SyncStatus.OFFLINE,
+                pending,
+                conflicts,
+                f"{pending} modification(s) bloquée(s) : session centrale refusée. "
+                "Reconnectez-vous avec le mot de passe défini au central.",
+            )
         else:
             self._emit(SyncStatus.SYNCED, pending, conflicts, report.summary())
 
@@ -261,6 +280,38 @@ class SyncManager(QThread):
         self._user_token = token
         self._elapsed_since_relogin = RELOGIN_SECONDS
         return True
+
+    def _share_keys(self, backend: SyncBackend) -> None:
+        """Échange les clés de ce poste contre le trousseau commun.
+
+        Sans cela, un visage enregistré sur un poste reste illisible sur les
+        autres et le kiosque répond « visage non enregistré ». Un échec n'est
+        pas bloquant : on réessaie au tour suivant.
+        """
+        exchange = getattr(backend, "exchange_keys", None)
+        if exchange is None or self._elapsed_since_keys < KEYS_SECONDS:
+            return
+        from cscom.config.secrets import get_store
+
+        store = get_store()
+        try:
+            ring = exchange(
+                [key.hex() for key in store.org_keys()],
+                [key.hex() for key in store.badge_keys()],
+            )
+            changed = store.merge_keyring(
+                org_keys=list(ring.get("org_keys") or []),
+                badge_keys=list(ring.get("badge_keys") or []),
+                primary_org=ring.get("primary_org"),
+                primary_badge=ring.get("primary_badge"),
+            )
+        except Exception:
+            # API pas encore mise à jour (404) ou réseau : on retentera.
+            self._elapsed_since_keys = KEYS_SECONDS - 60.0
+            return
+        self._elapsed_since_keys = 0.0
+        if changed:
+            self.keysChanged.emit()
 
     # --- Connexion persistante -----------------------------------------------
 

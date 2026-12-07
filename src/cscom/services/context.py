@@ -67,6 +67,8 @@ class AppContext:
         # seulement : ils permettent de rouvrir la session centrale quand le
         # réseau revient (voir cscom.sync.central_session).
         self.central_credentials: tuple[str, str] | None = None
+        # Le central a refusé le mot de passe saisi à la connexion.
+        self.central_refused = False
 
     def bind_device_uuid(self, device_uuid: str) -> None:
         """Adopt the immutable identity allocated by the activation server."""
@@ -90,6 +92,7 @@ class AppContext:
         self.session_uuid = None
         self.api_user_token = None
         self.central_credentials = None
+        self.central_refused = False
         self.write.with_user(None)
 
     @property

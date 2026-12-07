@@ -22,7 +22,7 @@
 ; ============================================================================
 
 #define AppName        "CSCOM Socoura"
-#define AppVersion     "1.1.0"
+#define AppVersion     "1.2.2"
 #define AppPublisher   "Centre de Sante Communautaire de Socoura"
 #define AppExe         "CSCOM Socoura.exe"
 #define AppDataDir     "{commonappdata}\CSCOM"

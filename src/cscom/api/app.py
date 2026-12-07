@@ -12,7 +12,7 @@ import os
 import re
 import secrets
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Annotated, Any
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
@@ -65,6 +65,23 @@ class BulkInsertRequest(BaseModel):
 class UserSessionRequest(BaseModel):
     username: str = Field(min_length=1, max_length=60)
     password: SecretStr
+
+
+_HEX_KEY = r"^[0-9a-fA-F]{64}$"
+
+
+class KeyExchangeRequest(BaseModel):
+    """Clés connues d'un poste, en hexadécimal : la principale en tête."""
+
+    org_keys: list[Annotated[str, Field(pattern=_HEX_KEY)]] = Field(
+        min_length=1, max_length=32
+    )
+    badge_keys: list[Annotated[str, Field(pattern=_HEX_KEY)]] = Field(
+        min_length=1, max_length=32
+    )
+
+
+_KEYRING_ID = "keyring"
 
 
 _USER_SESSION_SECONDS = 12 * 60 * 60
@@ -448,6 +465,53 @@ def create_app(backend: MongoBackend | None = None) -> FastAPI:
             ) from error
         return {"config": _wire(document)}
 
+    @app.post("/v1/device/keys")
+    def exchange_keys(
+        data: KeyExchangeRequest,
+        auth: tuple[MongoBackend, dict[str, Any]] = Depends(device_token),
+    ) -> dict[str, Any]:
+        """Met en commun les clés des visages et des badges.
+
+        Chaque poste envoie celles qu'il connaît et reçoit le trousseau complet.
+        Le premier poste à publier fixe les clés principales ; les autres
+        restent dans le trousseau pour relire visages et badges déjà produits.
+        Seul un poste approuvé y a accès (jeton du poste).
+        """
+        backend, device = auth
+        org_keys = [key.lower() for key in data.org_keys]
+        badge_keys = [key.lower() for key in data.badge_keys]
+        collection = backend._db["org_keyring"]
+        try:
+            collection.update_one(
+                {"_id": _KEYRING_ID},
+                {
+                    "$setOnInsert": {
+                        "primaryOrg": org_keys[0],
+                        "primaryBadge": badge_keys[0],
+                        "createdAt": datetime.now(UTC),
+                        "createdByDevice": str(device["_id"]),
+                    },
+                    "$addToSet": {
+                        "orgKeys": {"$each": org_keys},
+                        "badgeKeys": {"$each": badge_keys},
+                    },
+                },
+                upsert=True,
+            )
+            ring = collection.find_one({"_id": _KEYRING_ID})
+        except Exception as error:
+            raise HTTPException(
+                status_code=503, detail="Trousseau central indisponible."
+            ) from error
+        if ring is None:
+            raise HTTPException(status_code=503, detail="Trousseau central indisponible.")
+        return {
+            "primary_org": ring.get("primaryOrg"),
+            "primary_badge": ring.get("primaryBadge"),
+            "org_keys": list(ring.get("orgKeys", [])),
+            "badge_keys": list(ring.get("badgeKeys", [])),
+        }
+
     @app.get("/v1/sync/{table}")
     def pull(
         table: str,
@@ -538,7 +602,16 @@ def create_app(backend: MongoBackend | None = None) -> FastAPI:
         backend, user, role = authenticated_user(auth, user_token)
         _validate_table(table)
         payload = _unwire(data.payload)
-        _authorize_actor(user, payload)
+        existing = None
+        if any(payload.get(key) for key in _CREATOR_KEYS):
+            try:
+                current = backend.fetch_document(table, entity_uuid)
+            except Exception as error:
+                raise HTTPException(
+                    status_code=503, detail="Lecture centrale impossible."
+                ) from error
+            existing = current.data if current is not None else None
+        _authorize_actor(user, payload, existing=existing)
         _authorize_write(table, payload, role)
         if table == "devices":
             device = auth[1]
@@ -880,14 +953,38 @@ def _authorize_write(table: str, payload: dict[str, Any], role: Role) -> None:
         raise HTTPException(status_code=403, detail="Permission utilisateur insuffisante.")
 
 
-def _authorize_actor(user: dict[str, Any], payload: dict[str, Any]) -> None:
-    for key in ("updated_by", "created_by", "user_uuid", "reported_by"):
+_AUTHOR_KEYS = ("updated_by", "user_uuid")
+_CREATOR_KEYS = ("created_by", "reported_by")
+
+
+def _authorize_actor(
+    user: dict[str, Any], payload: dict[str, Any], *, existing: dict[str, Any] | None = None
+) -> None:
+    """L'auteur d'une écriture est l'utilisateur de la session.
+
+    Le créateur d'un enregistrement (``created_by``, ``reported_by``) n'est
+    contrôlé qu'à sa création : un administrateur qui clôture le signalement
+    d'un agent ne s'en déclare pas l'auteur. Sur une modification, ces champs
+    doivent rester ceux du document central.
+    """
+    me = str(user["_id"])
+    for key in _AUTHOR_KEYS:
         actor_uuid = payload.get(key)
-        if actor_uuid and str(actor_uuid) != str(user["_id"]):
+        if actor_uuid and str(actor_uuid) != me:
             raise HTTPException(
                 status_code=403,
                 detail="La session ne correspond pas à l'auteur de cette écriture.",
             )
+    for key in _CREATOR_KEYS:
+        actor_uuid = payload.get(key)
+        if not actor_uuid or str(actor_uuid) == me:
+            continue
+        if existing is not None and str(existing.get(key) or "") == str(actor_uuid):
+            continue
+        raise HTTPException(
+            status_code=403,
+            detail="La session ne correspond pas à l'auteur de cette écriture.",
+        )
 
 
 def _validate_table(table: str) -> None:

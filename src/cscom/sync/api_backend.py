@@ -62,6 +62,14 @@ class ApiBackend(SyncBackend):
     def org_config(self) -> dict | None:
         return self._request("GET", "/v1/org-config").get("config")
 
+    def exchange_keys(self, org_keys: list[str], badge_keys: list[str]) -> dict[str, Any]:
+        """Envoie les clés de ce poste et reçoit le trousseau commun."""
+        return self._request(
+            "POST",
+            "/v1/device/keys",
+            json={"org_keys": org_keys, "badge_keys": badge_keys},
+        )
+
     def device_status(self, _device_uuid: str) -> str | None:
         if not self.token:
             return None

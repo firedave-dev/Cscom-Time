@@ -436,20 +436,33 @@ class PunchView(QWidget):
 
         with connection() as conn:
             references = self.service.face_references(conn, resolution.employee.uuid)
+            stored = self.service.has_enrolled_face(conn, resolution.employee.uuid)
 
         if not references:
+            detail = (
+                "Visage enregistré sur un autre poste, illisible ici : clé non partagée."
+                if stored
+                else "Aucun visage de référence enregistré."
+            )
             with transaction() as conn:
                 self.service.record_rejection(
                     conn,
                     resolution=resolution,
                     anomaly=AnomalyCode.NO_FACE_ENROLLED,
-                    detail="Aucun visage de référence enregistré.",
+                    detail=detail,
                 )
-            self._show_failure(
-                "Visage non enregistré",
-                f"{resolution.display_name}, votre visage n'a pas encore été "
-                "enregistré.\nPrésentez-vous à l'administration.",
-            )
+            if stored:
+                self._show_failure(
+                    "Visage non lisible sur ce poste",
+                    f"{resolution.display_name}, votre visage a été enregistré sur "
+                    "un autre poste.\nPrésentez-vous à l'administration.",
+                )
+            else:
+                self._show_failure(
+                    "Visage non enregistré",
+                    f"{resolution.display_name}, votre visage n'a pas encore été "
+                    "enregistré.\nPrésentez-vous à l'administration.",
+                )
             return
 
         self._attempt = Attempt(
