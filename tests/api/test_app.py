@@ -66,7 +66,7 @@ class _Collection:
     def update_one(self, query: dict, update: dict, *, upsert: bool = False):
         document = self.find_one(query)
         if document is None and upsert:
-            document = {"_id": query["_id"]}
+            document = {"_id": query["_id"], **update.get("$setOnInsert", {})}
             self.documents.append(document)
         if document is not None:
             _apply_update(document, update)
@@ -116,6 +116,11 @@ def _apply_update(document: dict, update: dict) -> None:
         document.setdefault(key, []).append(value)
     for key, amount in update.get("$inc", {}).items():
         document[key] = int(document.get(key, 0)) + amount
+    for key, value in update.get("$addToSet", {}).items():
+        values = document.setdefault(key, [])
+        for item in value.get("$each", [value]) if isinstance(value, dict) else [value]:
+            if item not in values:
+                values.append(item)
 
 
 class _Backend:
@@ -129,6 +134,7 @@ class _Backend:
             "users": self.users,
             "api_user_sessions": self.user_sessions,
             "api_login_attempts": self.login_attempts,
+            "org_keyring": _Collection(),
         }
 
     def claim_activation(self, code: str, device: dict) -> dict | None:
@@ -623,3 +629,74 @@ def test_user_session_expires_and_is_bound_to_its_device() -> None:
         json={"payload": {}, "hlc": "1"},
     )
     assert expired.status_code == 401
+
+
+def test_admin_closes_an_incident_reported_by_the_kiosk_account() -> None:
+    """Le créateur d'un signalement reste le sien ; le clôturer n'usurpe rien."""
+    backend = _Backend()
+    incidents = _Collection()
+    incidents.documents.append({"_id": "incident-1", "reported_by": "user-pointage"})
+    backend._db["incidents"] = incidents
+    client = TestClient(create_app(backend=backend))
+    device_headers = _activate(client)
+    admin_headers = {
+        **device_headers,
+        "X-CSCOM-User-Token": _create_user_session(backend, client, device_headers, "ADMIN"),
+    }
+
+    closed = client.post(
+        "/v1/sync/incidents/incident-1",
+        headers=admin_headers,
+        json={
+            "payload": {
+                "status": "RESOLVED",
+                "reported_by": "user-pointage",
+                "updated_by": "user-admin",
+            },
+            "hlc": "2",
+        },
+    )
+    forged = client.post(
+        "/v1/sync/incidents/incident-2",
+        headers=admin_headers,
+        json={"payload": {"status": "OPEN", "reported_by": "user-pointage"}, "hlc": "1"},
+    )
+    rewritten = client.post(
+        "/v1/sync/incidents/incident-1",
+        headers=admin_headers,
+        json={
+            "payload": {"status": "RESOLVED", "reported_by": "someone-else"},
+            "hlc": "3",
+        },
+    )
+
+    assert closed.status_code == 200
+    assert forged.status_code == 403
+    assert rewritten.status_code == 403
+
+
+def test_stations_share_their_keys_through_the_api() -> None:
+    """Le premier poste fixe les clés principales ; aucun n'en perd."""
+    backend = _Backend()
+    client = TestClient(create_app(backend=backend))
+    headers = _activate(client)
+    first = {"org_keys": ["a" * 64], "badge_keys": ["b" * 64]}
+    second = {"org_keys": ["c" * 64], "badge_keys": ["d" * 64]}
+
+    assert client.post("/v1/device/keys", json=first, headers=headers).status_code == 200
+    ring = client.post("/v1/device/keys", json=second, headers=headers).json()
+
+    assert ring["primary_org"] == "a" * 64
+    assert ring["primary_badge"] == "b" * 64
+    assert ring["org_keys"] == ["a" * 64, "c" * 64]
+    assert ring["badge_keys"] == ["b" * 64, "d" * 64]
+
+
+def test_key_exchange_requires_an_approved_station_and_real_keys() -> None:
+    client = TestClient(create_app(backend=_Backend()))
+    payload = {"org_keys": ["a" * 64], "badge_keys": ["b" * 64]}
+    assert client.post("/v1/device/keys", json=payload).status_code == 401
+
+    headers = _activate(client)
+    bad = {"org_keys": ["pas-une-cle"], "badge_keys": ["b" * 64]}
+    assert client.post("/v1/device/keys", json=bad, headers=headers).status_code == 422

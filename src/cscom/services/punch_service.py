@@ -125,9 +125,16 @@ class PunchService:
         technique : la personne devant la caméra doit comprendre seule ce
         qu'elle doit faire.
         """
-        try:
-            token = parse_badge_code(scanned_text, get_store().badge_key())
-        except BadgeTokenError:
+        token = None
+        # Toutes les clés du trousseau : un badge imprimé par un autre poste,
+        # ou avant la mise en commun des clés, reste valable.
+        for key in get_store().badge_keys():
+            try:
+                token = parse_badge_code(scanned_text, key)
+                break
+            except BadgeTokenError:
+                continue
+        if token is None:
             return BadgeResolution(
                 ok=False,
                 anomaly=AnomalyCode.UNKNOWN_BADGE,
@@ -194,27 +201,20 @@ class PunchService:
         plutôt que de faire échouer tout le pointage : s'il en reste un bon,
         l'employé peut pointer.
         """
-        key = get_store().org_key()
+        keys = get_store().org_keys()
         references: list[np.ndarray] = []
         for row in self.faces.active_for(conn, employee_uuid):
-            try:
-                vector = decrypt_embedding(
-                    Ciphertext(
-                        cipher=row.encoding_cipher,
-                        nonce=row.encoding_nonce,
-                        tag=row.encoding_tag,
-                        key_id=row.key_id,
-                    ),
-                    key,
-                    employee_uuid,
-                )
-            except DecryptionError:
-                continue
-            references.append(np.asarray(vector, dtype=np.float32))
+            vector = _decrypt_with_any(row, keys, employee_uuid)
+            if vector is not None:
+                references.append(np.asarray(vector, dtype=np.float32))
         return references
 
     def has_enrolled_face(self, conn: Connection, employee_uuid: str) -> bool:
         return bool(self.faces.active_for(conn, employee_uuid))
+
+    def unreadable_faces(self, conn: Connection) -> set[str]:
+        enrolled, readable = face_status(conn, self.faces)
+        return enrolled - readable
 
     # --- 3. Décision ---------------------------------------------------------
 
@@ -585,3 +585,38 @@ def _maybe_time(value: str | None) -> time | None:
         return parse_hhmm(value)
     except ValueError:
         return None
+
+
+def _decrypt_with_any(row, keys: list[bytes], employee_uuid: str) -> list[float] | None:
+    """Essaie chaque clé du trousseau ; ``None`` si aucune ne convient."""
+    payload = Ciphertext(
+        cipher=row.encoding_cipher,
+        nonce=row.encoding_nonce,
+        tag=row.encoding_tag,
+        key_id=row.key_id,
+    )
+    for key in keys:
+        try:
+            return decrypt_embedding(payload, key, employee_uuid)
+        except DecryptionError:
+            continue
+    return None
+
+
+def face_status(conn: Connection, faces: FaceEncodingRepository) -> tuple[set[str], set[str]]:
+    """(employés ayant un visage, employés dont un visage est lisible ici).
+
+    Un visage enregistré par un poste dont la clé n'a pas encore été mise en
+    commun existe en base mais reste inutilisable au kiosque. La liste du
+    personnel doit le dire, au lieu d'afficher « Enregistré ».
+    """
+    keys = get_store().org_keys()
+    enrolled: set[str] = set()
+    readable: set[str] = set()
+    for row in faces.all_active(conn):
+        enrolled.add(row.employee_uuid)
+        if row.employee_uuid not in readable and _decrypt_with_any(
+            row, keys, row.employee_uuid
+        ) is not None:
+            readable.add(row.employee_uuid)
+    return enrolled, readable
