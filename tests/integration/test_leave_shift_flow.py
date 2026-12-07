@@ -7,12 +7,12 @@ from datetime import date, timedelta
 import pytest
 from sqlalchemy import select
 
-from cscom.core.clock import local_today
 from cscom.core.enums import ContractType, DeviceType
 from cscom.core.rules.shift_rules import week_start
 from cscom.data import schema
 from cscom.data.database import connection, transaction
 from cscom.data.repositories.employee_repo import ServiceRepository
+from cscom.services import leave_service as leave_module
 from cscom.services.auth_service import AuthService
 from cscom.services.bootstrap_service import BootstrapService
 from cscom.services.context import AppContext, PermissionDenied
@@ -21,6 +21,16 @@ from cscom.services.leave_service import LeaveForm, LeaveService
 from cscom.services.shift_service import ShiftService, ShiftWarning
 
 MONDAY = date(2026, 8, 24)
+
+# Les congés s'acquièrent au mois et se demandent avec préavis : une date
+# « dans quatre semaines » tombe l'année suivante en décembre, où rien n'est
+# encore acquis. Le jour courant est donc figé en milieu d'année.
+TODAY = date(2026, 6, 15)
+
+
+@pytest.fixture(autouse=True)
+def _fixed_today(monkeypatch) -> None:
+    monkeypatch.setattr(leave_module, "local_today", lambda: TODAY)
 
 
 @pytest.fixture
@@ -75,7 +85,7 @@ def test_leave_accrual_then_request_then_approval(centre) -> None:
     assert before.remaining == accrued
 
     # Le congé doit respecter le préavis : on le place dans quelques semaines.
-    start = week_start(local_today() + timedelta(weeks=4))
+    start = week_start(TODAY + timedelta(weeks=4))
     form = LeaveForm(
         employee_uuid=employee,
         leave_type_uuid=annual.uuid,
@@ -145,7 +155,7 @@ def test_cancelling_an_approved_leave_gives_the_days_back(centre) -> None:
         before = service.balance(conn, employee, annual.uuid)
 
     # Le congé doit respecter le préavis : on le place dans quelques semaines.
-    start = week_start(local_today() + timedelta(weeks=4))
+    start = week_start(TODAY + timedelta(weeks=4))
     with transaction() as conn:
         request_uuid = service.submit(
             conn,
@@ -176,7 +186,7 @@ def test_rejection_requires_a_reason(centre) -> None:
     context, people, _ = centre
     service = LeaveService(context)
     # Le congé doit respecter le préavis : on le place dans quelques semaines.
-    start = week_start(local_today() + timedelta(weeks=4))
+    start = week_start(TODAY + timedelta(weeks=4))
     with transaction() as conn:
         service.ensure_accrual(conn, people[0])
         annual = service.types.by_code(conn, "ANNUAL")
@@ -222,7 +232,7 @@ def test_a_pointage_account_cannot_approve_leave(centre) -> None:
     with connection() as conn:
         annual = service.types.by_code(conn, "ANNUAL")
     # Le congé doit respecter le préavis : on le place dans quelques semaines.
-    start = week_start(local_today() + timedelta(weeks=4))
+    start = week_start(TODAY + timedelta(weeks=4))
     with transaction() as conn:
         service.ensure_accrual(conn, people[0])
         request_uuid = service.submit(
@@ -319,7 +329,7 @@ def test_shift_during_approved_leave_is_refused(centre) -> None:
         types = {row.code: row.uuid for row in shifts.types.list_active(conn)}
 
     # Le congé doit respecter le préavis : on le place dans quelques semaines.
-    start = week_start(local_today() + timedelta(weeks=4))
+    start = week_start(TODAY + timedelta(weeks=4))
     with transaction() as conn:
         leaves.ensure_accrual(conn, people[0])
         request_uuid = leaves.submit(
