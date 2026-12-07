@@ -214,3 +214,59 @@ def test_an_update_never_steals_a_matricule_still_held_here(synced) -> None:  # 
     assert after.phone == "+223 76 00 00 00"
     assert after.matricule == renumbered
     assert not report.errors
+
+
+def test_a_legacy_station_without_created_at_is_accepted(synced) -> None:  # noqa: F811
+    """Les postes écrits par l'API n'avaient que « createdAt »."""
+    _context, backend, engine, _ = synced
+    backend.seed(
+        "devices",
+        "poste-ancien",
+        {
+            "name": "Poste Directrice Technique",
+            "device_type": "ADMIN",
+            "hostname": "SAYE",
+            "is_active": True,
+            "createdAt": "2026-08-26T15:05:27Z",
+        },
+        hlc=_HLC.format(40),
+    )
+    with transaction() as conn:
+        report = engine.pull_only(conn)
+
+    assert _inbox_status("poste-ancien") == "APPLIED"
+    assert not report.errors
+    with connection() as conn:
+        created = conn.execute(
+            select(schema.devices.c.created_at).where(schema.devices.c.uuid == "poste-ancien")
+        ).scalar_one()
+    assert created == "2026-08-26T15:05:27Z"
+
+
+def test_a_pending_document_of_a_deleted_employee_is_set_aside(synced) -> None:  # noqa: F811
+    context, backend, engine, employee_uuid = synced
+    backend.seed(
+        "employee_schedules",
+        "horaire-orphelin",
+        {
+            "employee_uuid": employee_uuid,
+            "schedule_uuid": "horaire-introuvable",
+            "valid_from": "2026-08-27",
+            "created_at": "2026-08-27T00:00:00Z",
+        },
+        hlc=_HLC.format(41),
+    )
+    with transaction() as conn:
+        assert engine.pull_only(conn).deferred == 1
+
+    with transaction() as conn:
+        conn.execute(
+            update(schema.employees)
+            .where(schema.employees.c.uuid == employee_uuid)
+            .values(deleted_at="2026-12-07T15:56:25Z")
+        )
+    with transaction() as conn:
+        report = engine.pull_only(conn)
+
+    assert report.deferred == 0
+    assert _inbox_status("horaire-orphelin") == "APPLIED"

@@ -55,7 +55,7 @@ _TWIN_NOTE = "Doublon d'un référentiel local de même code : références trad
 # horodatages ISO et HLC comme du texte : une modification centrale plus
 # récente pouvait être jugée ancienne, marquée traitée et jamais rejouée. Un
 # poste mis à jour relit donc une fois tout le central avec le moteur corrigé.
-RESYNC_GENERATION = "2"
+RESYNC_GENERATION = "3"
 _RESYNC_MARKER = "__resync__"
 
 
@@ -356,6 +356,7 @@ class SyncEngine:
             if not progressed:
                 break
         _restore_reassigned_matricules(conn)
+        _drop_orphans_of_deleted_employees(conn)
 
         from sqlalchemy import func
 
@@ -954,6 +955,16 @@ def _ensure_resync(conn: Connection) -> None:
             schema.sync_inbox.c.payload_json == "{}",
         )
     )
+    # Génération 3 : les documents refusés par une version antérieure (postes
+    # sans « created_at », par exemple) ont droit à un nouvel essai.
+    conn.execute(
+        update(schema.sync_inbox)
+        .where(
+            schema.sync_inbox.c.status == "REJECTED",
+            schema.sync_inbox.c.payload_json != "{}",
+        )
+        .values(status="PENDING", last_error=None, updated_at=utc_iso())
+    )
     values = {"last_pull_cursor": RESYNC_GENERATION, "updated_at": utc_iso()}
     if marker is None:
         conn.execute(
@@ -961,6 +972,45 @@ def _ensure_resync(conn: Connection) -> None:
         )
     else:
         conn.execute(update(state).where(state.c.collection == _RESYNC_MARKER).values(**values))
+
+
+def _drop_orphans_of_deleted_employees(conn: Connection) -> int:
+    """Classe les documents en attente qui ne concernent qu'une fiche supprimée.
+
+    Exemple réel : l'horaire d'embauche de la fiche de test attendait un
+    horaire qui n'existe nulle part. La fiche est supprimée ; ce document ne
+    sera jamais utile et ne doit pas rester affiché « en attente » à vie.
+    """
+    inbox = schema.sync_inbox
+    deleted = {
+        uuid
+        for (uuid,) in conn.execute(
+            select(schema.employees.c.uuid).where(schema.employees.c.deleted_at.is_not(None))
+        )
+    }
+    if not deleted:
+        return 0
+    dropped = 0
+    for row_id, payload in conn.execute(
+        select(inbox.c.id, inbox.c.payload_json).where(inbox.c.status == "DEFERRED")
+    ).all():
+        try:
+            data = json.loads(payload or "{}")
+        except ValueError:
+            continue
+        data = data.get("data", data) if isinstance(data, dict) else {}
+        if data.get("employee_uuid") in deleted:
+            conn.execute(
+                update(inbox)
+                .where(inbox.c.id == row_id)
+                .values(
+                    status="APPLIED",
+                    last_error="Fiche supprimée : document sans objet, ignoré.",
+                    updated_at=utc_iso(),
+                )
+            )
+            dropped += 1
+    return dropped
 
 
 def _foreign_key_gaps(
@@ -1046,6 +1096,11 @@ def _to_local(document: RemoteDocument, table) -> dict:
     columns = {column.name for column in table.columns} - {"uuid"}
     values = {key: value for key, value in document.data.items() if key in columns}
     values["updated_at"] = document.hlc or values.get("updated_at") or utc_iso()
+    if "created_at" in columns and not values.get("created_at"):
+        # Les premiers documents de postes, écrits directement par l'API,
+        # n'ont que « createdAt » : la colonne locale est obligatoire.
+        created = document.data.get("createdAt") or document.server_updated_at
+        values["created_at"] = str(created) if created else utc_iso()
     return values
 
 
